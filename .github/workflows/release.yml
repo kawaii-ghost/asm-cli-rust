@@ -17,6 +17,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_GENERATOR: Ninja
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   build-windows-x64:
@@ -26,7 +27,7 @@ jobs:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSVC Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -56,11 +57,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\asm-cli-rust.exe" "$stage\"
           Copy-Item "readme.md" "$stage\"
+          Copy-Item "LICENSE-MIT" "$stage\"
+          Copy-Item "LICENSE-SATA" "$stage\"
           Copy-Item -Recurse "examples" "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "asm-cli-rust-x86_64-pc-windows-msvc.zip" -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: asm-cli-rust-x86_64-pc-windows-msvc
           path: asm-cli-rust-x86_64-pc-windows-msvc.zip
@@ -71,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install native build dependencies
         run: |
@@ -92,11 +95,13 @@ jobs:
           mkdir -p dist-linux
           cp target/release/asm-cli-rust dist-linux/
           cp readme.md dist-linux/
+          cp LICENSE-MIT dist-linux/
+          cp LICENSE-SATA dist-linux/
           cp -r examples dist-linux/
           tar -C dist-linux -czf asm-cli-rust-x86_64-unknown-linux-gnu.tar.gz .
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: asm-cli-rust-x86_64-unknown-linux-gnu
           path: asm-cli-rust-x86_64-unknown-linux-gnu.tar.gz
@@ -108,7 +113,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -128,14 +133,16 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
             TAG="${INPUT_TAG}"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" \
+              --repo "${GITHUB_REPOSITORY}" \
               release-assets/asm-cli-rust-x86_64-pc-windows-msvc.zip \
               release-assets/asm-cli-rust-x86_64-unknown-linux-gnu.tar.gz \
               release-assets/SHA256SUMS.txt \
               --clobber
           else
             gh release create "$TAG" \
+              --repo "${GITHUB_REPOSITORY}" \
               release-assets/asm-cli-rust-x86_64-pc-windows-msvc.zip \
               release-assets/asm-cli-rust-x86_64-unknown-linux-gnu.tar.gz \
               release-assets/SHA256SUMS.txt \

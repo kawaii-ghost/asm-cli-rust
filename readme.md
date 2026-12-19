@@ -115,3 +115,9 @@ cargo build --release
 ## Go version
 
 https://github.com/cch123/asm-cli
+
+## License
+
+- New contributions in this fork are licensed under the **MIT License** ([LICENSE-MIT](LICENSE-MIT)).
+- Original code derived from `cch123/asm-cli-rust` retains **The Star And Thank Author License (SATA)** ([LICENSE-SATA](LICENSE-SATA)).
+- Prebuilt release binaries statically link **Keystone** and **Unicorn Engine** (both **GPL-2.0**); distribution of compiled binaries is subject to GPL-2.0.
