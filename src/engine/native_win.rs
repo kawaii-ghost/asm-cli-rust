@@ -81,8 +81,16 @@ static PIPE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 struct SendHandle(HANDLE);
+// SAFETY: Win32 `HANDLE` values are opaque kernel handle indices that can be safely transferred across threads
+// when access is synchronized by the owning protocol (IOCP / debugger thread / `Drop`).
 unsafe impl Send for SendHandle {}
+// SAFETY: Shared references to `SendHandle` only read the raw handle value for thread-safe Win32 APIs (e.g. `PostQueuedCompletionStatus`).
 unsafe impl Sync for SendHandle {}
+
+fn last_win32_err() -> u32 {
+    // SAFETY: `GetLastError` reads the calling thread's TEB last-error slot and has no memory safety preconditions.
+    unsafe { GetLastError() }
+}
 
 /// Thread-safe handle to wake the Windows IOCP event loop (e.g. from console keyboard input).
 #[derive(Clone)]
@@ -92,6 +100,7 @@ pub struct IocpNotifier {
 
 impl IocpNotifier {
     pub fn notify(&self) {
+        // SAFETY: `self.iocp.0` is an open IOCP handle owned by `NativeWin64` (outliving notifier callers), and `PostQueuedCompletionStatus` is thread-safe.
         unsafe {
             PostQueuedCompletionStatus(self.iocp.0, 0, IOCP_KEY_USER, null_mut());
         }
@@ -203,6 +212,7 @@ struct AlignedContext(CONTEXT);
 
 impl Default for AlignedContext {
     fn default() -> Self {
+        // SAFETY: `CONTEXT` is a C POD struct where all-zero bits are a valid representation.
         Self(unsafe { zeroed() })
     }
 }
@@ -235,6 +245,7 @@ struct XStateBuffer {
 
 impl XStateBuffer {
     fn new() -> Result<Self, String> {
+        // SAFETY: `GetEnabledXStateFeatures` queries the OS XSTATE feature mask and has no pointer preconditions.
         let enabled = unsafe { GetEnabledXStateFeatures() };
         let want_mask = enabled & (XSTATE_MASK_AVX | XSTATE_MASK_AVX512);
         let flags = if want_mask != 0 {
@@ -245,18 +256,20 @@ impl XStateBuffer {
 
         let mut len: u32 = 0;
         let mut dummy: *mut CONTEXT = null_mut();
+        // SAFETY: Passing null buffer queries the required XSTATE buffer size into `len` without dereferencing `dummy`.
         unsafe {
             InitializeContext2(null_mut(), flags, &mut dummy, &mut len, want_mask);
         }
         if len == 0 {
             return Err(format!(
                 "InitializeContext2(size query) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         let chunks = (len as usize).div_ceil(64).max(1);
         let mut storage = vec![Aligned64([0u8; 64]); chunks];
         let mut ctx_ptr: *mut CONTEXT = null_mut();
+        // SAFETY: `storage` is 64-byte aligned and at least `len` bytes long; `InitializeContext2` initializes `ctx_ptr` within `storage`.
         let ok = unsafe {
             InitializeContext2(
                 storage.as_mut_ptr().cast(),
@@ -269,15 +282,16 @@ impl XStateBuffer {
         if ok == 0 || ctx_ptr.is_null() {
             return Err(format!(
                 "InitializeContext2 failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         if want_mask != 0 {
+            // SAFETY: `ctx_ptr` was just initialized by `InitializeContext2` with `want_mask` and lives in `storage`.
             let ok_mask = unsafe { SetXStateFeaturesMask(ctx_ptr, want_mask) };
             if ok_mask == 0 {
                 return Err(format!(
                     "SetXStateFeaturesMask failed with Win32 error {}",
-                    unsafe { GetLastError() }
+                    last_win32_err()
                 ));
             }
         }
@@ -292,17 +306,20 @@ impl XStateBuffer {
 
 fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdState), String> {
     let xbuf = XStateBuffer::new()?;
+    // SAFETY: `thread` is a valid suspended/debug-stopped child thread handle and `xbuf.ctx_ptr` is an initialized XSTATE `CONTEXT`.
     let ok = unsafe { GetThreadContext(thread, xbuf.ctx_ptr) };
     if ok == 0 {
         return Err(format!(
             "GetThreadContext failed with Win32 error {}",
-            unsafe { GetLastError() }
+            last_win32_err()
         ));
     }
 
+    // SAFETY: `xbuf.ctx_ptr` is valid, aligned, and populated by `GetThreadContext` inside `xbuf._storage`.
     let ctx = AlignedContext(unsafe { *xbuf.ctx_ptr });
     let mut simd = SimdState::default();
 
+    // SAFETY: `CONTEXT_FLOATING_POINT_AMD64` was requested, so the `FltSave` union view of `CONTEXT` is active and valid.
     let flt = unsafe { &ctx.0.Anonymous.FltSave };
     for i in 0..16 {
         let m = flt.XmmRegisters[i];
@@ -312,12 +329,15 @@ fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdSta
 
     if xbuf.want_mask != 0 {
         let mut present_mask: u64 = 0;
+        // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` populated by `GetThreadContext`.
         let got_mask = unsafe { GetXStateFeaturesMask(xbuf.ctx_ptr, &mut present_mask) };
         if got_mask != 0 {
             if (present_mask & XSTATE_MASK_AVX) != 0 {
                 let mut flen: u32 = 0;
+                // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the feature byte length.
                 let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX, &mut flen) };
                 if !ptr.is_null() && flen >= 256 {
+                    // SAFETY: `LocateXStateFeature` returned a non-null pointer into `xbuf._storage` with at least 256 readable bytes.
                     let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 256) };
                     for i in 0..16 {
                         simd.zmm[i][16..32].copy_from_slice(&src[i * 16..(i + 1) * 16]);
@@ -326,9 +346,11 @@ fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdSta
             }
             if (present_mask & (1u64 << XSTATE_AVX512_KMASK)) != 0 {
                 let mut flen: u32 = 0;
+                // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the opmask feature byte length.
                 let ptr =
                     unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_KMASK, &mut flen) };
                 if !ptr.is_null() && flen >= 64 {
+                    // SAFETY: `LocateXStateFeature` returned a non-null pointer into `xbuf._storage` with at least 64 readable bytes.
                     let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 64) };
                     for i in 0..8 {
                         simd.k[i] = u64::from_le_bytes(src[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -337,9 +359,11 @@ fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdSta
             }
             if (present_mask & (1u64 << XSTATE_AVX512_ZMM_H)) != 0 {
                 let mut flen: u32 = 0;
+                // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the ZMM_Hi256 feature byte length.
                 let ptr =
                     unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM_H, &mut flen) };
                 if !ptr.is_null() && flen >= 512 {
+                    // SAFETY: `LocateXStateFeature` returned a non-null pointer into `xbuf._storage` with at least 512 readable bytes.
                     let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 512) };
                     for i in 0..16 {
                         simd.zmm[i][32..64].copy_from_slice(&src[i * 32..(i + 1) * 32]);
@@ -348,9 +372,11 @@ fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdSta
             }
             if (present_mask & (1u64 << XSTATE_AVX512_ZMM)) != 0 {
                 let mut flen: u32 = 0;
+                // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the Hi16_ZMM feature byte length.
                 let ptr =
                     unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM, &mut flen) };
                 if !ptr.is_null() && flen >= 1024 {
+                    // SAFETY: `LocateXStateFeature` returned a non-null pointer into `xbuf._storage` with at least 1024 readable bytes.
                     let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 1024) };
                     for i in 0..16 {
                         simd.zmm[16 + i][0..64].copy_from_slice(&src[i * 64..(i + 1) * 64]);
@@ -369,6 +395,7 @@ fn write_thread_context_xstate(
     simd: &SimdState,
 ) -> Result<(), String> {
     let xbuf = XStateBuffer::new()?;
+    // SAFETY: `xbuf.ctx_ptr` points to a uniquely owned, aligned `CONTEXT` inside `xbuf._storage`; `FltSave` is active under `xbuf.flags`.
     unsafe {
         *xbuf.ctx_ptr = ctx.0;
         (*xbuf.ctx_ptr).ContextFlags = xbuf.flags;
@@ -380,17 +407,20 @@ fn write_thread_context_xstate(
     }
 
     if xbuf.want_mask != 0 {
+        // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` initialized with `xbuf.want_mask`.
         let ok_mask = unsafe { SetXStateFeaturesMask(xbuf.ctx_ptr, xbuf.want_mask) };
         if ok_mask == 0 {
             return Err(format!(
                 "SetXStateFeaturesMask(write) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         if (xbuf.want_mask & XSTATE_MASK_AVX) != 0 {
             let mut flen: u32 = 0;
+            // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the AVX feature byte length.
             let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX, &mut flen) };
             if !ptr.is_null() && flen >= 256 {
+                // SAFETY: `ptr` points into uniquely owned `xbuf._storage` with at least 256 writable bytes.
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 256) };
                 for i in 0..16 {
                     dst[i * 16..(i + 1) * 16].copy_from_slice(&simd.zmm[i][16..32]);
@@ -399,8 +429,10 @@ fn write_thread_context_xstate(
         }
         if (xbuf.want_mask & (1u64 << XSTATE_AVX512_KMASK)) != 0 {
             let mut flen: u32 = 0;
+            // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the opmask feature byte length.
             let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_KMASK, &mut flen) };
             if !ptr.is_null() && flen >= 64 {
+                // SAFETY: `ptr` points into uniquely owned `xbuf._storage` with at least 64 writable bytes.
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 64) };
                 for i in 0..8 {
                     dst[i * 8..(i + 1) * 8].copy_from_slice(&simd.k[i].to_le_bytes());
@@ -409,8 +441,10 @@ fn write_thread_context_xstate(
         }
         if (xbuf.want_mask & (1u64 << XSTATE_AVX512_ZMM_H)) != 0 {
             let mut flen: u32 = 0;
+            // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the ZMM_Hi256 feature byte length.
             let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM_H, &mut flen) };
             if !ptr.is_null() && flen >= 512 {
+                // SAFETY: `ptr` points into uniquely owned `xbuf._storage` with at least 512 writable bytes.
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 512) };
                 for i in 0..16 {
                     dst[i * 32..(i + 1) * 32].copy_from_slice(&simd.zmm[i][32..64]);
@@ -419,8 +453,10 @@ fn write_thread_context_xstate(
         }
         if (xbuf.want_mask & (1u64 << XSTATE_AVX512_ZMM)) != 0 {
             let mut flen: u32 = 0;
+            // SAFETY: `xbuf.ctx_ptr` is a valid XSTATE `CONTEXT` and `flen` receives the Hi16_ZMM feature byte length.
             let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM, &mut flen) };
             if !ptr.is_null() && flen >= 1024 {
+                // SAFETY: `ptr` points into uniquely owned `xbuf._storage` with at least 1024 writable bytes.
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024) };
                 for i in 0..16 {
                     dst[i * 64..(i + 1) * 64].copy_from_slice(&simd.zmm[16 + i][0..64]);
@@ -429,11 +465,12 @@ fn write_thread_context_xstate(
         }
     }
 
+    // SAFETY: `thread` is a valid debug-stopped child thread handle and `xbuf.ctx_ptr` is a fully initialized XSTATE `CONTEXT`.
     let ok = unsafe { SetThreadContext(thread, xbuf.ctx_ptr) };
     if ok == 0 {
         return Err(format!(
             "SetThreadContext failed with Win32 error {}",
-            unsafe { GetLastError() }
+            last_win32_err()
         ));
     }
     Ok(())
@@ -468,6 +505,7 @@ pub struct ExportedSymbol {
 /// Entry point for the internal suspended child stub process (`--internal-stub`).
 pub fn run_stub() -> ! {
     loop {
+        // SAFETY: `Sleep(INFINITE)` parks the child stub thread until the parent debugger redirects RIP or terminates it.
         unsafe {
             Sleep(INFINITE);
         }
@@ -513,11 +551,12 @@ impl NativeWin64 {
             .collect();
 
         // Create IOCP Proactor completion queue (single consumer: main thread).
+        // SAFETY: Creating a new standalone IOCP with `INVALID_HANDLE_VALUE` and null existing port has no pointer preconditions.
         let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp.is_null() {
             return Err(format!(
                 "CreateIoCompletionPort failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
 
@@ -530,6 +569,7 @@ impl NativeWin64 {
         );
         let pipe_name_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
+        // SAFETY: `pipe_name_wide` is NUL-terminated UTF-16 and security attributes pointer is null (default descriptor).
         let stdout_read = unsafe {
             CreateNamedPipeW(
                 pipe_name_wide.as_ptr(),
@@ -543,18 +583,21 @@ impl NativeWin64 {
             )
         };
         if stdout_read == INVALID_HANDLE_VALUE || stdout_read.is_null() {
+            // SAFETY: `iocp` is an open handle owned by this function, closed on error path.
             unsafe {
                 CloseHandle(iocp);
             }
             return Err(format!(
                 "CreateNamedPipeW(stdout) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
 
+        // SAFETY: `stdout_read` (opened with `FILE_FLAG_OVERLAPPED`) and `iocp` are valid open handles.
         let bound = unsafe { CreateIoCompletionPort(stdout_read, iocp, IOCP_KEY_STDOUT, 0) };
         if bound.is_null() {
-            let err = unsafe { GetLastError() };
+            let err = last_win32_err();
+            // SAFETY: `stdout_read` and `iocp` are open handles owned by this function, closed on error path.
             unsafe {
                 CloseHandle(stdout_read);
                 CloseHandle(iocp);
@@ -570,6 +613,7 @@ impl NativeWin64 {
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: 1,
         };
+        // SAFETY: `pipe_name_wide` is NUL-terminated UTF-16 and `&sa` is a valid initialized `SECURITY_ATTRIBUTES`.
         let stdout_write = unsafe {
             CreateFileW(
                 pipe_name_wide.as_ptr(),
@@ -582,7 +626,8 @@ impl NativeWin64 {
             )
         };
         if stdout_write == INVALID_HANDLE_VALUE || stdout_write.is_null() {
-            let err = unsafe { GetLastError() };
+            let err = last_win32_err();
+            // SAFETY: `stdout_read` and `iocp` are open handles owned by this function, closed on error path.
             unsafe {
                 CloseHandle(stdout_read);
                 CloseHandle(iocp);
@@ -595,8 +640,10 @@ impl NativeWin64 {
 
         let mut stdin_read: HANDLE = null_mut();
         let mut stdin_write: HANDLE = null_mut();
+        // SAFETY: `&mut stdin_read`, `&mut stdin_write`, and `&sa` are valid pointers for `CreatePipe`.
         if unsafe { CreatePipe(&mut stdin_read, &mut stdin_write, &sa, 0) } == 0 {
-            let err = unsafe { GetLastError() };
+            let err = last_win32_err();
+            // SAFETY: `stdout_write`, `stdout_read`, and `iocp` are open handles owned by this function, closed on error path.
             unsafe {
                 CloseHandle(stdout_write);
                 CloseHandle(stdout_read);
@@ -604,6 +651,7 @@ impl NativeWin64 {
             }
             return Err(format!("CreatePipe(stdin) failed with Win32 error {}", err));
         }
+        // SAFETY: `stdin_write` is an open handle owned by this function; clearing `HANDLE_FLAG_INHERIT` prevents child inheritance.
         unsafe {
             SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
         }
@@ -641,6 +689,7 @@ impl NativeWin64 {
             Ok(Ok(init)) => init,
             Ok(Err(err)) => {
                 let _ = dbg_thread.join();
+                // SAFETY: Debugger thread exited without transferring ownership; close parent-owned handles.
                 unsafe {
                     CloseHandle(stdin_write);
                     CloseHandle(stdout_read);
@@ -650,6 +699,7 @@ impl NativeWin64 {
             }
             Err(_) => {
                 let _ = dbg_thread.join();
+                // SAFETY: Debugger thread exited without transferring ownership; close parent-owned handles.
                 unsafe {
                     CloseHandle(stdin_write);
                     CloseHandle(stdout_read);
@@ -661,6 +711,8 @@ impl NativeWin64 {
 
         let job_handle = create_kill_on_close_job(init.process_handle.0);
 
+        // SAFETY: `OVERLAPPED` is a C POD struct where all-zero bits are required before passing to overlapped I/O.
+        let initial_overlapped: OVERLAPPED = unsafe { zeroed() };
         let mut instance = Self {
             process_handle: init.process_handle.0,
             thread_handle: init.thread_handle.0,
@@ -669,7 +721,7 @@ impl NativeWin64 {
             stdin_write,
             stdout_read,
             stdout_ov: Box::new(OverlappedRead {
-                overlapped: unsafe { zeroed() },
+                overlapped: initial_overlapped,
                 buf: [0u8; 4096],
                 pending: false,
             }),
@@ -692,6 +744,7 @@ impl NativeWin64 {
         instance.arm_stdout_read()?;
 
         // Allocate execution arena (code + IAT + trampolines) with DEP-safe W^X permissions.
+        // SAFETY: `instance.process_handle` is our debugged child process; null base lets the OS choose a page-aligned `ARENA_SIZE` region.
         let arena = unsafe {
             VirtualAllocEx(
                 instance.process_handle,
@@ -704,7 +757,7 @@ impl NativeWin64 {
         if arena.is_null() {
             return Err(format!(
                 "VirtualAllocEx failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         instance.code_base = arena as u64;
@@ -714,6 +767,7 @@ impl NativeWin64 {
 
         // Lock .rodata/.rdata section to PAGE_READONLY (DEP + real read-only protection).
         let mut old_prot = 0u32;
+        // SAFETY: `code_base + RODATA_OFFSET` with length `STATIC_SECTION_SIZE` is a valid page-aligned subrange of our child arena.
         let ok_ro = unsafe {
             VirtualProtectEx(
                 instance.process_handle,
@@ -726,7 +780,7 @@ impl NativeWin64 {
         if ok_ro == 0 {
             return Err(format!(
                 "VirtualProtectEx(.rodata -> RO) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
 
@@ -793,6 +847,7 @@ impl NativeWin64 {
         if section == super::statics::SectionKind::Rodata {
             let ro_base = self.code_base + RODATA_OFFSET as u64;
             let mut old_prot = 0u32;
+            // SAFETY: `ro_base` with length `STATIC_SECTION_SIZE` is a page-aligned subrange of our child arena.
             let ok_rw = unsafe {
                 VirtualProtectEx(
                     self.process_handle,
@@ -805,10 +860,11 @@ impl NativeWin64 {
             if ok_rw == 0 {
                 return Err(format!(
                     "VirtualProtectEx(.rodata -> RW) failed with Win32 error {}",
-                    unsafe { GetLastError() }
+                    last_win32_err()
                 ));
             }
             let write_res = self.write_remote(address, data);
+            // SAFETY: Restores `.rodata` subrange of our child arena back to `PAGE_READONLY`.
             let ok_ro = unsafe {
                 VirtualProtectEx(
                     self.process_handle,
@@ -822,7 +878,7 @@ impl NativeWin64 {
             if ok_ro == 0 {
                 return Err(format!(
                     "VirtualProtectEx(.rodata -> RO) failed with Win32 error {}",
-                    unsafe { GetLastError() }
+                    last_win32_err()
                 ));
             }
             Ok(())
@@ -849,7 +905,9 @@ impl NativeWin64 {
         if self.stdout_ov.pending || self.stdout_read.is_null() {
             return Ok(());
         }
+        // SAFETY: `OVERLAPPED` is a C POD struct zeroed before each new overlapped `ReadFile` submission.
         self.stdout_ov.overlapped = unsafe { zeroed() };
+        // SAFETY: `self.stdout_ov` is heap-pinned in a `Box` whose address stays stable until cancelled/drained in `Drop` or completed via IOCP.
         let ok = unsafe {
             ReadFile(
                 self.stdout_read,
@@ -864,7 +922,7 @@ impl NativeWin64 {
             self.stdout_ov.pending = true;
             return Ok(());
         }
-        let err = unsafe { GetLastError() };
+        let err = last_win32_err();
         if err == ERROR_IO_PENDING {
             self.stdout_ov.pending = true;
             Ok(())
@@ -882,6 +940,7 @@ impl NativeWin64 {
             let mut bytes = 0u32;
             let mut key = 0usize;
             let mut ov_ptr: *mut OVERLAPPED = null_mut();
+            // SAFETY: `self.iocp` is an open IOCP handle owned by `Self` and all out-pointers are valid stack locals.
             let ok = unsafe {
                 GetQueuedCompletionStatus(self.iocp, &mut bytes, &mut key, &mut ov_ptr, timeout_ms)
             };
@@ -935,6 +994,7 @@ impl NativeWin64 {
             let mut bytes = 0u32;
             let mut key = 0usize;
             let mut ov_ptr: *mut OVERLAPPED = null_mut();
+            // SAFETY: `self.iocp` is an open IOCP handle owned by `Self`; timeout 0 performs a non-blocking dequeue.
             let ok = unsafe {
                 GetQueuedCompletionStatus(self.iocp, &mut bytes, &mut key, &mut ov_ptr, 0)
             };
@@ -951,12 +1011,14 @@ impl NativeWin64 {
                 }
                 IOCP_KEY_EXEC_DONE => {
                     // Re-post so async callers never miss an ExecDone notification.
+                    // SAFETY: `self.iocp` is an open IOCP handle owned by `Self`.
                     unsafe {
                         PostQueuedCompletionStatus(self.iocp, 0, IOCP_KEY_EXEC_DONE, null_mut());
                     }
                     break;
                 }
                 IOCP_KEY_USER => {
+                    // SAFETY: `self.iocp` is an open IOCP handle owned by `Self`.
                     unsafe {
                         PostQueuedCompletionStatus(self.iocp, 0, IOCP_KEY_USER, null_mut());
                     }
@@ -980,6 +1042,7 @@ impl NativeWin64 {
             let chunk = &data[total..];
             let to_write = chunk.len().min(u32::MAX as usize) as u32;
             let mut written = 0u32;
+            // SAFETY: `self.stdin_write` is an open pipe handle owned by `Self`, and `chunk` is readable for `to_write` bytes.
             let ok = unsafe {
                 WriteFile(
                     self.stdin_write,
@@ -992,7 +1055,7 @@ impl NativeWin64 {
             if ok == 0 {
                 return Err(format!(
                     "WriteFile(stdin) failed with Win32 error {}",
-                    unsafe { GetLastError() }
+                    last_win32_err()
                 ));
             }
             if written == 0 {
@@ -1084,6 +1147,7 @@ impl NativeWin64 {
                 }
                 Some(IocpEvent::UserWakeup) => {
                     // Re-post user wakeup for the TUI event loop.
+                    // SAFETY: `self.iocp` is an open IOCP handle owned by `Self`.
                     unsafe {
                         PostQueuedCompletionStatus(self.iocp, 0, IOCP_KEY_USER, null_mut());
                     }
@@ -1098,6 +1162,7 @@ impl NativeWin64 {
     pub fn request_interrupt(&self) {
         self.interrupt_flag.store(true, Ordering::Release);
         if !self.process_handle.is_null() {
+            // SAFETY: `self.process_handle` is our debugged child process; `DebugBreakProcess` injects a breakpoint exception safely.
             unsafe {
                 DebugBreakProcess(self.process_handle);
             }
@@ -1115,9 +1180,12 @@ impl NativeWin64 {
             match self.wait_iocp_event(rem.min(200)) {
                 Some(IocpEvent::ExecDone(_)) => return,
                 Some(IocpEvent::Stdout(bytes)) => self.pending_stdout.extend_from_slice(&bytes),
-                Some(IocpEvent::UserWakeup) => unsafe {
-                    PostQueuedCompletionStatus(self.iocp, 0, IOCP_KEY_USER, null_mut());
-                },
+                Some(IocpEvent::UserWakeup) => {
+                    // SAFETY: `self.iocp` is an open IOCP handle owned by `Self`; re-post user wakeup for the TUI loop.
+                    unsafe {
+                        PostQueuedCompletionStatus(self.iocp, 0, IOCP_KEY_USER, null_mut());
+                    }
+                }
                 None => {}
             }
         }
@@ -1250,6 +1318,7 @@ impl NativeWin64 {
 
     pub fn read_xmm(&self) -> ([u128; 16], u32) {
         let mut regs = [0u128; 16];
+        // SAFETY: `self.last_ctx` was populated with `CONTEXT_FLOATING_POINT_AMD64`, so the `FltSave` union view is active.
         let flt = unsafe { &self.last_ctx.0.Anonymous.FltSave };
         for (i, slot) in regs.iter_mut().enumerate() {
             let m = flt.XmmRegisters[i];
@@ -1267,6 +1336,7 @@ impl NativeWin64 {
         if idx >= 16 {
             return Err(format!("invalid xmm index: {}", idx));
         }
+        // SAFETY: `idx < 16` is bounds-checked above and `FltSave` is the active union view in `self.last_ctx`.
         unsafe {
             let m = &mut self.last_ctx.0.Anonymous.FltSave.XmmRegisters[idx];
             m.Low = val as u64;
@@ -1290,6 +1360,7 @@ impl NativeWin64 {
             return Err(format!("invalid ymm index: {}", idx));
         }
         self.last_simd.zmm[idx][0..32].copy_from_slice(&val);
+        // SAFETY: `idx < 16` is bounds-checked above and `FltSave` is the active union view in `self.last_ctx`.
         unsafe {
             let m = &mut self.last_ctx.0.Anonymous.FltSave.XmmRegisters[idx];
             m.Low = u64::from_le_bytes(val[0..8].try_into().unwrap());
@@ -1309,6 +1380,7 @@ impl NativeWin64 {
         }
         self.last_simd.zmm[idx] = val;
         if idx < 16 {
+            // SAFETY: `idx < 16` is checked above and `FltSave` is the active union view in `self.last_ctx`.
             unsafe {
                 let m = &mut self.last_ctx.0.Anonymous.FltSave.XmmRegisters[idx];
                 m.Low = u64::from_le_bytes(val[0..8].try_into().unwrap());
@@ -1335,6 +1407,7 @@ impl NativeWin64 {
     pub fn read_mem(&self, address: u64, size: usize) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; size];
         let mut read = 0usize;
+        // SAFETY: `self.process_handle` is our debugged child process, and `buf` has `size` writable bytes; remote `address` is validated by the kernel.
         let ok = unsafe {
             ReadProcessMemory(
                 self.process_handle,
@@ -1350,7 +1423,7 @@ impl NativeWin64 {
                 address,
                 size,
                 read,
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         Ok(buf)
@@ -1373,6 +1446,7 @@ impl NativeWin64 {
         let mut dll_handles: Vec<(&'static str, *mut c_void)> = Vec::new();
         for &dll in SEARCH_DLLS {
             let cname = CString::new(dll).map_err(|e| e.to_string())?;
+            // SAFETY: `cname` is a valid NUL-terminated ASCII DLL name (`kernel32.dll`, `kernelbase.dll`, `ntdll.dll`).
             let h = unsafe { LoadLibraryA(cname.as_ptr().cast()) };
             if !h.is_null() {
                 dll_handles.push((dll, h));
@@ -1386,6 +1460,7 @@ impl NativeWin64 {
             let cfunc = CString::new(func_name).map_err(|e| e.to_string())?;
             let mut resolved = None;
             for &(dll, hmod) in &dll_handles {
+                // SAFETY: `hmod` is a non-null module handle returned by `LoadLibraryA` and `cfunc` is NUL-terminated.
                 let proc = unsafe { GetProcAddress(hmod, cfunc.as_ptr().cast()) };
                 if let Some(f) = proc {
                     resolved = Some((dll, f as usize as u64));
@@ -1421,6 +1496,7 @@ impl NativeWin64 {
         if !iat_bytes.is_empty() {
             self.write_remote(iat_base, &iat_bytes)?;
             let mut old_prot = 0u32;
+            // SAFETY: `iat_base` (`PAGE_SIZE` bytes) is a page-aligned subrange of our child arena.
             let ok = unsafe {
                 VirtualProtectEx(
                     self.process_handle,
@@ -1433,7 +1509,7 @@ impl NativeWin64 {
             if ok == 0 {
                 return Err(format!(
                     "VirtualProtectEx(IAT -> RO) failed with Win32 error {}",
-                    unsafe { GetLastError() }
+                    last_win32_err()
                 ));
             }
         }
@@ -1441,6 +1517,7 @@ impl NativeWin64 {
         if !tramp_bytes.is_empty() {
             self.write_remote(trampoline_base, &tramp_bytes)?;
             let mut old_prot = 0u32;
+            // SAFETY: `trampoline_base` (`PAGE_SIZE` bytes) is a page-aligned subrange of our child arena.
             let ok = unsafe {
                 VirtualProtectEx(
                     self.process_handle,
@@ -1453,9 +1530,10 @@ impl NativeWin64 {
             if ok == 0 {
                 return Err(format!(
                     "VirtualProtectEx(trampolines -> RX) failed with Win32 error {}",
-                    unsafe { GetLastError() }
+                    last_win32_err()
                 ));
             }
+            // SAFETY: `self.process_handle` is our child process and `trampoline_base..+tramp_bytes.len()` is mapped executable memory.
             unsafe {
                 FlushInstructionCache(
                     self.process_handle,
@@ -1470,6 +1548,7 @@ impl NativeWin64 {
 
     fn write_code_slice(&self, offset: usize, payload: &[u8]) -> Result<(), String> {
         let mut old_prot = 0u32;
+        // SAFETY: `self.code_base` (`TEXT_SECTION_SIZE` bytes) is the page-aligned `.text` subrange of our child arena.
         let ok_rw = unsafe {
             VirtualProtectEx(
                 self.process_handle,
@@ -1482,13 +1561,14 @@ impl NativeWin64 {
         if ok_rw == 0 {
             return Err(format!(
                 "VirtualProtectEx(.text -> RW) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
 
         let dest = self.code_base + offset as u64;
         let write_res = self.write_remote(dest, payload);
 
+        // SAFETY: Restores the `.text` subrange of our child arena back to `PAGE_EXECUTE_READ` (W^X).
         let ok_rx = unsafe {
             VirtualProtectEx(
                 self.process_handle,
@@ -1502,10 +1582,11 @@ impl NativeWin64 {
         if ok_rx == 0 {
             return Err(format!(
                 "VirtualProtectEx(.text -> RX) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
 
+        // SAFETY: `self.process_handle` is our child process and `dest..+payload.len()` is within `.text`.
         unsafe {
             FlushInstructionCache(self.process_handle, dest as *const c_void, payload.len());
         }
@@ -1514,6 +1595,7 @@ impl NativeWin64 {
 
     fn write_remote(&self, address: u64, data: &[u8]) -> Result<(), String> {
         let mut written = 0usize;
+        // SAFETY: `self.process_handle` is our debugged child process, and `data` is readable for `data.len()` bytes; remote `address` is validated by the kernel.
         let ok = unsafe {
             WriteProcessMemory(
                 self.process_handle,
@@ -1529,7 +1611,7 @@ impl NativeWin64 {
                 address,
                 data.len(),
                 written,
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         Ok(())
@@ -1552,14 +1634,17 @@ fn debugger_thread_main(
     shared_completion: Arc<Mutex<Option<ExecCompletion>>>,
     interrupt_flag: Arc<AtomicBool>,
 ) {
+    // SAFETY: `STARTUPINFOW` is a C POD struct where all-zero bits are valid before setting `cb` and handles.
     let mut si: STARTUPINFOW = unsafe { zeroed() };
     si.cb = size_of::<STARTUPINFOW>() as u32;
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = stdout_write.0;
     si.hStdError = stdout_write.0;
     si.hStdInput = stdin_read.0;
+    // SAFETY: `PROCESS_INFORMATION` is a C POD output struct populated by `CreateProcessW`.
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
 
+    // SAFETY: `app_wide` and `cmd_wide` are NUL-terminated UTF-16 (`cmd_wide` is mutable as required by `CreateProcessW`), and `si`/`pi` are valid.
     let ok = unsafe {
         CreateProcessW(
             app_wide.as_ptr(),
@@ -1574,6 +1659,7 @@ fn debugger_thread_main(
             &mut pi,
         )
     };
+    // SAFETY: Child-side pipe handles have been inherited (or spawn failed) and are closed once in the parent.
     unsafe {
         CloseHandle(stdout_write.0);
         CloseHandle(stdin_read.0);
@@ -1581,11 +1667,12 @@ fn debugger_thread_main(
     if ok == 0 {
         let _ = init_tx.send(Err(format!(
             "CreateProcessW failed with Win32 error {}",
-            unsafe { GetLastError() }
+            last_win32_err()
         )));
         return;
     }
 
+    // SAFETY: Called on the debugger thread that owns the debugged child; ensures child terminates if debugger exits.
     unsafe {
         DebugSetProcessKillOnExit(1);
     }
@@ -1596,49 +1683,61 @@ fn debugger_thread_main(
 
     // Wait for initial loader breakpoint using blocking kernel WaitForDebugEvent(INFINITE).
     let init_res = loop {
+        // SAFETY: `DEBUG_EVENT` is a C POD output struct populated by `WaitForDebugEvent`.
         let mut ev: DEBUG_EVENT = unsafe { zeroed() };
+        // SAFETY: Called on the debugger thread that created the child with `DEBUG_ONLY_THIS_PROCESS`.
         let got = unsafe { WaitForDebugEvent(&mut ev, INFINITE) };
         if got == 0 {
             break Err(format!(
                 "WaitForDebugEvent(init) failed with Win32 error {}",
-                unsafe { GetLastError() }
+                last_win32_err()
             ));
         }
         match ev.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
+                // SAFETY: `dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT`, so `ev.u.CreateProcessInfo` is the active union arm.
                 let hfile = unsafe { ev.u.CreateProcessInfo.hFile };
                 if !hfile.is_null() && hfile != INVALID_HANDLE_VALUE {
+                    // SAFETY: Windows transfers ownership of `CreateProcessInfo.hFile` to the debugger, which must close it.
                     unsafe {
                         CloseHandle(hfile);
                     }
                 }
+                // SAFETY: Continues the debug event just received from `WaitForDebugEvent` on this debugger thread.
                 unsafe {
                     ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                 }
             }
             LOAD_DLL_DEBUG_EVENT => {
+                // SAFETY: `dwDebugEventCode == LOAD_DLL_DEBUG_EVENT`, so `ev.u.LoadDll` is the active union arm.
                 let hfile = unsafe { ev.u.LoadDll.hFile };
                 if !hfile.is_null() && hfile != INVALID_HANDLE_VALUE {
+                    // SAFETY: Windows transfers ownership of `LoadDll.hFile` to the debugger, which must close it.
                     unsafe {
                         CloseHandle(hfile);
                     }
                 }
+                // SAFETY: Continues the debug event just received from `WaitForDebugEvent` on this debugger thread.
                 unsafe {
                     ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                 }
             }
             EXCEPTION_DEBUG_EVENT => {
+                // SAFETY: `dwDebugEventCode == EXCEPTION_DEBUG_EVENT`, so `ev.u.Exception` is the active union arm.
                 let code = unsafe { ev.u.Exception.ExceptionRecord.ExceptionCode };
                 if code == EXCEPTION_BREAKPOINT {
                     last_event_tid = ev.dwThreadId;
                     break Ok(());
                 }
+                // SAFETY: Passes non-breakpoint startup exception back to the debuggee's exception handler.
                 unsafe {
                     ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
                 }
             }
             EXIT_PROCESS_DEBUG_EVENT => {
+                // SAFETY: `dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT`, so `ev.u.ExitProcess` is the active union arm.
                 let exit_code = unsafe { ev.u.ExitProcess.dwExitCode };
+                // SAFETY: Acknowledges the exit debug event on this debugger thread.
                 unsafe {
                     ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                 }
@@ -1647,13 +1746,17 @@ fn debugger_thread_main(
                     exit_code
                 ));
             }
-            _ => unsafe {
-                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
-            },
+            _ => {
+                // SAFETY: Continues any other debug event received from `WaitForDebugEvent` on this debugger thread.
+                unsafe {
+                    ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                }
+            }
         }
     };
 
     if let Err(err) = init_res {
+        // SAFETY: Initialization failed before transferring handles to `NativeWin64`; terminate child and close handles once.
         unsafe {
             TerminateProcess(pi.hProcess, 1);
             CloseHandle(pi.hThread);
@@ -1666,6 +1769,7 @@ fn debugger_thread_main(
     let (initial_ctx, initial_simd) = match read_thread_context_xstate(pi.hThread) {
         Ok(pair) => pair,
         Err(err) => {
+            // SAFETY: Context read failed before transferring handles to `NativeWin64`; terminate child and close handles once.
             unsafe {
                 TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
@@ -1715,12 +1819,13 @@ fn debugger_thread_main(
                     continue;
                 }
 
+                // SAFETY: Resumes the stopped debuggee thread (`last_event_tid`) from this debugger thread.
                 let cont = unsafe { ContinueDebugEvent(pid, last_event_tid, DBG_CONTINUE) };
                 if cont == 0 {
                     let comp = ExecCompletion {
                         result: Err(format!(
                             "ContinueDebugEvent failed with Win32 error {}",
-                            unsafe { GetLastError() }
+                            last_win32_err()
                         )),
                         ctx,
                         simd,
@@ -1731,13 +1836,15 @@ fn debugger_thread_main(
                 }
 
                 let comp = loop {
+                    // SAFETY: `DEBUG_EVENT` is a C POD output struct populated by `WaitForDebugEvent`.
                     let mut ev: DEBUG_EVENT = unsafe { zeroed() };
+                    // SAFETY: Called on the debugger thread that owns the debugged child process.
                     let got = unsafe { WaitForDebugEvent(&mut ev, INFINITE) };
                     if got == 0 {
                         break ExecCompletion {
                             result: Err(format!(
                                 "WaitForDebugEvent failed with Win32 error {}",
-                                unsafe { GetLastError() }
+                                last_win32_err()
                             )),
                             ctx,
                             simd,
@@ -1746,6 +1853,7 @@ fn debugger_thread_main(
                     }
                     match ev.dwDebugEventCode {
                         EXCEPTION_DEBUG_EVENT => {
+                            // SAFETY: `dwDebugEventCode == EXCEPTION_DEBUG_EVENT`, so `ev.u.Exception` is the active union arm.
                             let exc = unsafe { ev.u.Exception.ExceptionRecord };
                             let exc_code = exc.ExceptionCode;
                             let exc_addr = exc.ExceptionAddress as u64;
@@ -1810,13 +1918,16 @@ fn debugger_thread_main(
                                 } else {
                                     DBG_EXCEPTION_NOT_HANDLED
                                 };
+                                // SAFETY: Continues the debug event for the secondary thread on this debugger thread.
                                 unsafe {
                                     ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status);
                                 }
                             }
                         }
                         EXIT_PROCESS_DEBUG_EVENT => {
+                            // SAFETY: `dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT`, so `ev.u.ExitProcess` is the active union arm.
                             let exit_code = unsafe { ev.u.ExitProcess.dwExitCode };
+                            // SAFETY: Acknowledges the child exit debug event on this debugger thread.
                             unsafe {
                                 ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                             }
@@ -1831,19 +1942,25 @@ fn debugger_thread_main(
                             };
                         }
                         LOAD_DLL_DEBUG_EVENT => {
+                            // SAFETY: `dwDebugEventCode == LOAD_DLL_DEBUG_EVENT`, so `ev.u.LoadDll` is the active union arm.
                             let hfile = unsafe { ev.u.LoadDll.hFile };
                             if !hfile.is_null() && hfile != INVALID_HANDLE_VALUE {
+                                // SAFETY: Windows transfers ownership of `LoadDll.hFile` to the debugger, which must close it.
                                 unsafe {
                                     CloseHandle(hfile);
                                 }
                             }
+                            // SAFETY: Continues the `LOAD_DLL_DEBUG_EVENT` on this debugger thread.
                             unsafe {
                                 ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                             }
                         }
-                        _ => unsafe {
-                            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
-                        },
+                        _ => {
+                            // SAFETY: Continues any other debug event on this debugger thread.
+                            unsafe {
+                                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                            }
+                        }
                     }
                 };
 
@@ -1869,6 +1986,7 @@ fn deliver_completion(
         if let Ok(mut guard) = shared_completion.lock() {
             *guard = Some(comp);
         }
+        // SAFETY: `iocp.0` remains open until after `dbg_thread.join()` in `NativeWin64::drop`, and `PostQueuedCompletionStatus` is thread-safe.
         unsafe {
             PostQueuedCompletionStatus(iocp.0, 0, IOCP_KEY_EXEC_DONE, null_mut());
         }
@@ -1882,6 +2000,7 @@ impl Drop for NativeWin64 {
         }
         self.interrupt_flag.store(true, Ordering::Release);
         if self.code_base != 0 && self.exited.is_none() && !self.process_handle.is_null() {
+            // SAFETY: `self.code_base` was allocated by `VirtualAllocEx` in `self.process_handle`; `MEM_RELEASE` with size 0 frees it.
             unsafe {
                 VirtualFreeEx(
                     self.process_handle,
@@ -1892,6 +2011,7 @@ impl Drop for NativeWin64 {
             }
         }
         if self.exited.is_none() && !self.process_handle.is_null() {
+            // SAFETY: `self.process_handle` is our debugged child process; terminating it wakes the debugger thread cleanly.
             unsafe {
                 TerminateProcess(self.process_handle, 0);
             }
@@ -1901,6 +2021,7 @@ impl Drop for NativeWin64 {
         }
         // Cancel and drain any in-flight overlapped ReadFile via IOCP before dropping `stdout_ov`.
         if self.stdout_ov.pending && !self.stdout_read.is_null() {
+            // SAFETY: `self.stdout_read` is an open overlapped pipe handle and `self.stdout_ov.overlapped` is the active in-flight `OVERLAPPED`.
             unsafe {
                 CancelIoEx(self.stdout_read, &raw mut self.stdout_ov.overlapped);
             }
@@ -1910,6 +2031,7 @@ impl Drop for NativeWin64 {
                 let mut bytes = 0u32;
                 let mut key = 0usize;
                 let mut ov_ptr: *mut OVERLAPPED = null_mut();
+                // SAFETY: `self.iocp` is still open; draining ensures the kernel no longer references `self.stdout_ov` before deallocation.
                 let ok = unsafe {
                     GetQueuedCompletionStatus(self.iocp, &mut bytes, &mut key, &mut ov_ptr, 100)
                 };
@@ -1923,31 +2045,37 @@ impl Drop for NativeWin64 {
             self.stdout_ov.pending = false;
         }
         if !self.thread_handle.is_null() {
+            // SAFETY: Owned child thread handle closed once after `dbg_thread` has joined.
             unsafe {
                 CloseHandle(self.thread_handle);
             }
         }
         if !self.process_handle.is_null() {
+            // SAFETY: Owned child process handle closed once after `dbg_thread` has joined.
             unsafe {
                 CloseHandle(self.process_handle);
             }
         }
         if !self.job_handle.is_null() {
+            // SAFETY: Owned Job Object handle closed once in `Drop`.
             unsafe {
                 CloseHandle(self.job_handle);
             }
         }
         if !self.stdin_write.is_null() {
+            // SAFETY: Owned child stdin pipe handle closed once in `Drop`.
             unsafe {
                 CloseHandle(self.stdin_write);
             }
         }
         if !self.stdout_read.is_null() {
+            // SAFETY: Owned child stdout pipe handle closed once after cancelling/draining overlapped I/O.
             unsafe {
                 CloseHandle(self.stdout_read);
             }
         }
         if !self.iocp.is_null() {
+            // SAFETY: Owned IOCP handle closed last after `dbg_thread` has joined and overlapped I/O is drained.
             unsafe {
                 CloseHandle(self.iocp);
             }
@@ -1956,6 +2084,8 @@ impl Drop for NativeWin64 {
 }
 
 fn create_kill_on_close_job(process: HANDLE) -> HANDLE {
+    // SAFETY: `CreateJobObjectW` with null args creates an anonymous job; `info` is a valid initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`
+    // passed with its exact byte size; `process` is our child process handle, and `job` is closed on any failure path.
     unsafe {
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
@@ -1980,6 +2110,8 @@ fn create_kill_on_close_job(process: HANDLE) -> HANDLE {
 fn query_thread_teb(thread_handle: HANDLE) -> Option<u64> {
     let ntdll = CString::new("ntdll.dll").ok()?;
     let func = CString::new("NtQueryInformationThread").ok()?;
+    // SAFETY: `ntdll` and `func` are NUL-terminated ASCII strings; `NtQueryInformationThread` in `ntdll.dll` has the exact
+    // `NtQueryInformationThreadFn` ABI; `info` is a zeroed `ThreadBasicInformation` buffer passed with its exact byte size.
     unsafe {
         let hmod = LoadLibraryA(ntdll.as_ptr().cast());
         if hmod.is_null() {

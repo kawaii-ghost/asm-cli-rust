@@ -39,6 +39,7 @@ struct EventFd(c_int);
 
 impl EventFd {
     fn new() -> Result<Self, String> {
+        // SAFETY: `eventfd` with valid flags (`EFD_NONBLOCK | EFD_CLOEXEC`) has no memory preconditions; return value < 0 is checked below.
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
             return Err(format!("eventfd failed: {}", IoError::last_os_error()));
@@ -48,6 +49,7 @@ impl EventFd {
 
     fn signal(&self) {
         let one: u64 = 1;
+        // SAFETY: `self.0` is an open eventfd owned by `Self`, and `&raw const one` points to 8 readable bytes as required by eventfd(2).
         unsafe {
             let _ = libc::write(self.0, (&raw const one).cast(), size_of::<u64>());
         }
@@ -56,6 +58,7 @@ impl EventFd {
     fn drain(&self) {
         let mut buf: u64 = 0;
         loop {
+            // SAFETY: `self.0` is an open non-blocking eventfd owned by `Self`, and `&raw mut buf` points to 8 writable bytes.
             let n = unsafe { libc::read(self.0, (&raw mut buf).cast(), size_of::<u64>()) };
             if n <= 0 {
                 break;
@@ -67,6 +70,7 @@ impl EventFd {
 impl Drop for EventFd {
     fn drop(&mut self) {
         if self.0 >= 0 {
+            // SAFETY: `self.0` is an owned file descriptor closed once in `Drop`.
             unsafe {
                 libc::close(self.0);
             }
@@ -190,6 +194,10 @@ struct SpawnInit {
 /// Entry point for the internal child stub process (`--internal-stub <pipe_fd>`)
 /// spawned via `posix_spawn`.
 pub fn run_stub(pipe_fd: c_int) -> ! {
+    // SAFETY: Runs exclusively in the dedicated single-threaded child stub process.
+    // `mmap` allocates a page-aligned `ARENA_SIZE` anonymous region checked against `MAP_FAILED`;
+    // `mprotect` sub-ranges (`0..TEXT_SECTION_SIZE`, `RODATA_OFFSET..+STATIC_SECTION_SIZE`) are page-aligned and within the mapping;
+    // `addr_bytes` is a valid stack slice written to the inherited `pipe_fd`, followed by `ptrace(PTRACE_TRACEME)` and `SIGSTOP`.
     unsafe {
         // Terminate child automatically if parent exits unexpectedly.
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
@@ -288,6 +296,7 @@ impl NativeUnix64 {
         let exe_cstr = CString::new(exe_path.as_os_str().as_bytes())
             .map_err(|e| format!("invalid executable path: {}", e))?;
 
+        // SAFETY: `epoll_create1` with `EPOLL_CLOEXEC` has no pointer preconditions; negative fd is checked below.
         let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
             return Err(format!(
@@ -298,6 +307,7 @@ impl NativeUnix64 {
         let exec_eventfd = match EventFd::new() {
             Ok(fd) => Arc::new(fd),
             Err(err) => {
+                // SAFETY: `epoll_fd` is a valid owned fd not yet stored in `Self`, closed on error path.
                 unsafe {
                     libc::close(epoll_fd);
                 }
@@ -307,6 +317,7 @@ impl NativeUnix64 {
         let user_eventfd = match EventFd::new() {
             Ok(fd) => Arc::new(fd),
             Err(err) => {
+                // SAFETY: `epoll_fd` is a valid owned fd not yet stored in `Self`, closed on error path.
                 unsafe {
                     libc::close(epoll_fd);
                 }
@@ -338,6 +349,7 @@ impl NativeUnix64 {
                 );
             })
             .map_err(|e| {
+                // SAFETY: `epoll_fd` is a valid owned fd not yet stored in `Self`, closed on error path.
                 unsafe {
                     libc::close(epoll_fd);
                 }
@@ -348,6 +360,7 @@ impl NativeUnix64 {
             Ok(Ok(init)) => init,
             Ok(Err(err)) => {
                 let _ = tracer_thread.join();
+                // SAFETY: `epoll_fd` is a valid owned fd not yet stored in `Self`, closed on error path.
                 unsafe {
                     libc::close(epoll_fd);
                 }
@@ -355,6 +368,7 @@ impl NativeUnix64 {
             }
             Err(_) => {
                 let _ = tracer_thread.join();
+                // SAFETY: `epoll_fd` is a valid owned fd not yet stored in `Self`, closed on error path.
                 unsafe {
                     libc::close(epoll_fd);
                 }
@@ -428,7 +442,9 @@ impl NativeUnix64 {
                 None => timeout_ms,
             };
 
+            // SAFETY: `libc::epoll_event` is a C POD struct where all-zero bits are a valid representation.
             let mut events: [libc::epoll_event; 4] = unsafe { zeroed() };
+            // SAFETY: `self.epoll_fd` is an open epoll fd owned by `Self`, and `events` has capacity `events.len()`.
             let n = unsafe {
                 libc::epoll_wait(
                     self.epoll_fd,
@@ -560,6 +576,7 @@ impl NativeUnix64 {
         }
         let mut chunk = [0u8; 4096];
         loop {
+            // SAFETY: `self.stdout_read_fd` is a valid non-blocking pipe fd owned by `Self`, and `chunk` is a writable 4096-byte buffer.
             let n =
                 unsafe { libc::read(self.stdout_read_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if n <= 0 {
@@ -585,6 +602,7 @@ impl NativeUnix64 {
         }
         let mut total = 0usize;
         while total < data.len() {
+            // SAFETY: `self.stdin_write_fd` is an open pipe fd owned by `Self`, and `&data[total..]` is valid for `data.len() - total` bytes.
             let n = unsafe {
                 libc::write(
                     self.stdin_write_fd,
@@ -699,6 +717,7 @@ impl NativeUnix64 {
     pub fn request_interrupt(&self) {
         self.interrupt_flag.store(true, Ordering::Release);
         if self.child_pid > 0 {
+            // SAFETY: `self.child_pid > 0` is the PID of our traced child process; sending `SIGSTOP` is async-signal-safe and causes `waitpid` to stop.
             unsafe {
                 libc::kill(self.child_pid, libc::SIGSTOP);
             }
@@ -982,16 +1001,19 @@ impl Drop for NativeUnix64 {
             let _ = handle.join();
         }
         if self.epoll_fd >= 0 {
+            // SAFETY: `self.epoll_fd` is owned by `Self` and closed once in `Drop` after the tracer thread has joined.
             unsafe {
                 libc::close(self.epoll_fd);
             }
         }
         if self.stdin_write_fd >= 0 {
+            // SAFETY: `self.stdin_write_fd` is owned by `Self` and closed once in `Drop`.
             unsafe {
                 libc::close(self.stdin_write_fd);
             }
         }
         if self.stdout_read_fd >= 0 {
+            // SAFETY: `self.stdout_read_fd` is owned by `Self` and closed once in `Drop`.
             unsafe {
                 libc::close(self.stdout_read_fd);
             }
@@ -1004,6 +1026,7 @@ fn epoll_add(epoll_fd: c_int, fd: c_int, token: u64) -> Result<(), String> {
         events: libc::EPOLLIN as u32,
         u64: token,
     };
+    // SAFETY: `epoll_fd` and `fd` are open fds owned by the caller, and `&mut ev` is a valid initialized `epoll_event`.
     let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
     if rc < 0 {
         return Err(format!(
@@ -1016,6 +1039,7 @@ fn epoll_add(epoll_fd: c_int, fd: c_int, token: u64) -> Result<(), String> {
 }
 
 fn epoll_del(epoll_fd: c_int, fd: c_int) {
+    // SAFETY: `epoll_fd` and `fd` are open fds; `EPOLL_CTL_DEL` ignores the event pointer on Linux >= 2.6.9.
     unsafe {
         let _ = libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, null_mut());
     }
@@ -1031,6 +1055,7 @@ fn read_remote_mem(child_pid: libc::pid_t, address: u64, size: usize) -> Result<
         iov_base: address as usize as *mut c_void,
         iov_len: size,
     };
+    // SAFETY: `local_iov` points to `buf` which has `size` writable bytes; `remote_iov` is validated by the kernel in `child_pid`'s address space.
     let n = unsafe { libc::process_vm_readv(child_pid, &local_iov, 1, &remote_iov, 1, 0) };
     if n < 0 || (n as usize) < size {
         return Err(format!(
@@ -1060,6 +1085,7 @@ fn ptrace_write_mem(child_pid: libc::pid_t, address: u64, data: &[u8]) -> Result
         word_bytes[byte_off..byte_off + copy_len].copy_from_slice(&data[offset..offset + copy_len]);
         let word = u64::from_le_bytes(word_bytes) as usize;
 
+        // SAFETY: Called from the tracer thread while `child_pid` is ptrace-stopped; `aligned_addr` is 8-byte aligned in the child address space.
         let rc = unsafe {
             libc::ptrace(
                 libc::PTRACE_POKEDATA,
@@ -1154,11 +1180,13 @@ fn ptrace_get_all_regs(
     child_pid: libc::pid_t,
     layout: &XStateLayout,
 ) -> Result<LinuxRegSnapshot, String> {
+    // SAFETY: `libc::user_regs_struct` is a C POD struct where all-zero bits are valid.
     let mut regs: libc::user_regs_struct = unsafe { zeroed() };
     let mut iov = libc::iovec {
         iov_base: (&raw mut regs).cast(),
         iov_len: size_of::<libc::user_regs_struct>(),
     };
+    // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `iov` points to `regs` with its exact byte size.
     let rc = unsafe {
         libc::ptrace(
             libc::PTRACE_GETREGSET,
@@ -1174,11 +1202,13 @@ fn ptrace_get_all_regs(
         ));
     }
 
+    // SAFETY: `libc::user_fpregs_struct` is a C POD struct where all-zero bits are valid.
     let mut fpregs: libc::user_fpregs_struct = unsafe { zeroed() };
     let mut fp_iov = libc::iovec {
         iov_base: (&raw mut fpregs).cast(),
         iov_len: size_of::<libc::user_fpregs_struct>(),
     };
+    // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `fp_iov` points to `fpregs` with its exact byte size.
     unsafe {
         let _ = libc::ptrace(
             libc::PTRACE_GETREGSET,
@@ -1200,6 +1230,7 @@ fn ptrace_get_all_regs(
             iov_base: xstate.as_mut_ptr().cast(),
             iov_len: xstate.len(),
         };
+        // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `xs_iov` points to writable `xstate` buffer of `xstate.len()` bytes.
         let xs_rc = unsafe {
             libc::ptrace(
                 libc::PTRACE_GETREGSET,
@@ -1257,6 +1288,7 @@ fn ptrace_set_regs(child_pid: libc::pid_t, regs: &libc::user_regs_struct) -> Res
         iov_base: (&raw mut copy).cast(),
         iov_len: size_of::<libc::user_regs_struct>(),
     };
+    // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `iov` points to initialized `copy` with its exact byte size.
     let rc = unsafe {
         libc::ptrace(
             libc::PTRACE_SETREGSET,
@@ -1286,6 +1318,7 @@ fn ptrace_set_simd(
             iov_base: copy.as_mut_ptr().cast(),
             iov_len: copy.len(),
         };
+        // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `xs_iov` points to valid `copy` of `copy.len()` bytes.
         let rc = unsafe {
             libc::ptrace(
                 libc::PTRACE_SETREGSET,
@@ -1303,6 +1336,7 @@ fn ptrace_set_simd(
         iov_base: (&raw mut copy).cast(),
         iov_len: size_of::<libc::user_fpregs_struct>(),
     };
+    // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `fp_iov` points to initialized `copy` with its exact byte size.
     let rc = unsafe {
         libc::ptrace(
             libc::PTRACE_SETREGSET,
@@ -1338,6 +1372,7 @@ fn deliver_completion(
 
 fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<SpawnInit, String> {
     let mut pipe_fds: [c_int; 2] = [0; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element `c_int` array writable by `libc::pipe`.
     if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
         return Err(format!("pipe failed: {}", IoError::last_os_error()));
     }
@@ -1345,7 +1380,9 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
     let write_fd = pipe_fds[1];
 
     let mut out_fds: [c_int; 2] = [0; 2];
+    // SAFETY: `out_fds` is a valid 2-element `c_int` array writable by `libc::pipe`.
     if unsafe { libc::pipe(out_fds.as_mut_ptr()) } != 0 {
+        // SAFETY: `read_fd` and `write_fd` are open fds owned by this function, closed on error path.
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
@@ -1356,7 +1393,9 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
     let out_write_fd = out_fds[1];
 
     let mut in_fds: [c_int; 2] = [0; 2];
+    // SAFETY: `in_fds` is a valid 2-element `c_int` array writable by `libc::pipe`.
     if unsafe { libc::pipe(in_fds.as_mut_ptr()) } != 0 {
+        // SAFETY: All 4 fds are open and owned by this function, closed on error path.
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
@@ -1368,9 +1407,12 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
     let in_read_fd = in_fds[0];
     let in_write_fd = in_fds[1];
 
+    // SAFETY: `posix_spawn_file_actions_t` is initialized immediately below by `posix_spawn_file_actions_init`.
     let mut file_actions: libc::posix_spawn_file_actions_t = unsafe { zeroed() };
+    // SAFETY: `&mut file_actions` is a valid uninitialized/zeroed `posix_spawn_file_actions_t`.
     let rc_init = unsafe { libc::posix_spawn_file_actions_init(&mut file_actions) };
     if rc_init != 0 {
+        // SAFETY: All 6 pipe fds are open and owned by this function, closed on error path.
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
@@ -1385,6 +1427,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
         ));
     }
 
+    // SAFETY: `file_actions` was successfully initialized above and all fds are valid open pipe descriptors.
     let actions_ok = unsafe {
         libc::posix_spawn_file_actions_addclose(&mut file_actions, read_fd) == 0
             && libc::posix_spawn_file_actions_addclose(&mut file_actions, out_read_fd) == 0
@@ -1396,6 +1439,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
             && libc::posix_spawn_file_actions_addclose(&mut file_actions, out_write_fd) == 0
     };
     if !actions_ok {
+        // SAFETY: `file_actions` was initialized above and all 6 pipe fds are open; destroyed/closed on error path.
         unsafe {
             libc::posix_spawn_file_actions_destroy(&mut file_actions);
             libc::close(read_fd);
@@ -1418,6 +1462,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
     ];
 
     let mut child_pid: libc::pid_t = 0;
+    // SAFETY: `exe_cstr`, `argv` (null-terminated with pointers valid for the call), `file_actions`, and `environ` are all valid.
     let rc_spawn = unsafe {
         libc::posix_spawn(
             &mut child_pid,
@@ -1428,6 +1473,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
             environ,
         )
     };
+    // SAFETY: `file_actions` is destroyed once after `posix_spawn`, and the child-side pipe ends are closed in the parent.
     unsafe {
         libc::posix_spawn_file_actions_destroy(&mut file_actions);
         libc::close(write_fd);
@@ -1435,6 +1481,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
         libc::close(in_read_fd);
     }
     if rc_spawn != 0 {
+        // SAFETY: Remaining parent-side pipe fds are open and closed on spawn failure.
         unsafe {
             libc::close(read_fd);
             libc::close(out_read_fd);
@@ -1443,6 +1490,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
         return Err(format!("posix_spawn failed: errno {}", rc_spawn));
     }
 
+    // SAFETY: `out_read_fd` is an open pipe fd owned by this function; setting `O_NONBLOCK` is safe for epoll draining.
     unsafe {
         let flags = libc::fcntl(out_read_fd, libc::F_GETFL);
         if flags >= 0 {
@@ -1453,6 +1501,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
     let mut addr_buf = [0u8; 8];
     let mut read_total = 0usize;
     while read_total < addr_buf.len() {
+        // SAFETY: `read_fd` is an open pipe fd and `&mut addr_buf[read_total..]` has `addr_buf.len() - read_total` writable bytes.
         let n = unsafe {
             libc::read(
                 read_fd,
@@ -1461,6 +1510,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
             )
         };
         if n <= 0 {
+            // SAFETY: Cleanup on stub handshake failure: close open fds and terminate/reap the spawned `child_pid`.
             unsafe {
                 libc::close(read_fd);
                 libc::close(out_read_fd);
@@ -1473,14 +1523,17 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
         }
         read_total += n as usize;
     }
+    // SAFETY: `read_fd` is no longer needed after reading `code_base` and is closed once.
     unsafe {
         libc::close(read_fd);
     }
     let code_base = u64::from_le_bytes(addr_buf);
 
     let mut status: c_int = 0;
+    // SAFETY: `child_pid` is our spawned child process and `&mut status` is a valid writable `c_int`.
     let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
     if waited < 0 {
+        // SAFETY: Cleanup on `waitpid` failure: close open fds and terminate/reap `child_pid`.
         unsafe {
             libc::close(out_read_fd);
             libc::close(in_write_fd);
@@ -1491,6 +1544,7 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
         return Err(format!("waitpid failed: {}", IoError::last_os_error()));
     }
     if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGSTOP {
+        // SAFETY: Cleanup on unexpected child status: close open fds and terminate/reap `child_pid`.
         unsafe {
             libc::close(out_read_fd);
             libc::close(in_write_fd);
@@ -1563,6 +1617,7 @@ fn tracer_thread_main(
     let mut child_exited = false;
 
     if init_tx.send(Ok(init)).is_err() {
+        // SAFETY: Parent dropped receiver before receiving `init`; terminate and reap our spawned `child_pid`.
         unsafe {
             libc::kill(child_pid, libc::SIGKILL);
             let mut st = 0;
@@ -1624,6 +1679,7 @@ fn tracer_thread_main(
                     continue;
                 }
 
+                // SAFETY: `child_pid` is ptrace-stopped by this tracer thread; null addr/data resumes without delivering a signal.
                 if unsafe {
                     libc::ptrace(
                         libc::PTRACE_CONT,
@@ -1647,6 +1703,7 @@ fn tracer_thread_main(
 
                 let mut status: c_int = 0;
                 let waited = loop {
+                    // SAFETY: `child_pid` is our traced child process and `&mut status` is a valid writable `c_int`.
                     let w = unsafe { libc::waitpid(child_pid, &mut status, 0) };
                     if w < 0 && IoError::last_os_error().raw_os_error() == Some(libc::EINTR) {
                         continue;
@@ -1747,6 +1804,7 @@ fn tracer_thread_main(
     }
 
     if !child_exited && child_pid > 0 {
+        // SAFETY: Tracer loop is exiting while `child_pid` is still alive; send `SIGKILL` and reap it to prevent zombies.
         unsafe {
             libc::kill(child_pid, libc::SIGKILL);
             let mut st = 0;

@@ -1,6 +1,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use crate::engine::machine::{Backend, BlockResult, Machine, MachineError};
+use crate::engine::native::NATIVE_SUPPORTED;
 use crate::engine::statics::{
     BlockLineAction, DirectiveOutcome, PendingBlock, SectionKind, SectionLineAction, SectionScope,
     parse_stdin_command, starts_multiline_block,
@@ -22,10 +23,6 @@ enum AssemblerSyntax {
     NASM,
 }
 
-#[cfg(any(
-    all(windows, target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendArg {
     Native,
@@ -40,10 +37,6 @@ struct Args {
     #[arg(short, long, value_enum)]
     syntax: Option<AssemblerSyntax>,
 
-    #[cfg(any(
-        all(windows, target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
     #[arg(short, long, value_enum)]
     backend: Option<BackendArg>,
 
@@ -420,7 +413,6 @@ fn handle_plain_top_level_line(
         return false;
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     if trimmed == ":exports" {
         m.print_exports();
         return false;
@@ -744,26 +736,17 @@ fn main() {
         None => "x64".to_string(),
     };
 
-    #[cfg(any(
-        all(windows, target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
     let backend = match args.backend {
         Some(BackendArg::Native) => Backend::Native,
         Some(BackendArg::Unicorn) => Backend::Unicorn,
         None => {
-            if arch_name == "x64" {
+            if NATIVE_SUPPORTED && arch_name == "x64" {
                 Backend::Native
             } else {
                 Backend::Unicorn
             }
         }
     };
-    #[cfg(not(any(
-        all(windows, target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    )))]
-    let backend = Backend::Unicorn;
 
     let syntax = args.syntax.unwrap_or(AssemblerSyntax::INTEL);
 
