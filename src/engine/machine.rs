@@ -410,6 +410,7 @@ pub struct Machine<'a> {
     undo_stack: Vec<MachineSnapshot>,
     unicorn_init: Option<(u64, u64, u64, u64, Prot)>,
     keystone_syntax: Option<String>,
+    last_exec_warning: Option<String>,
 }
 
 impl<'a> Machine<'a> {
@@ -523,6 +524,7 @@ impl<'a> Machine<'a> {
             undo_stack: Vec::new(),
             unicorn_init: None,
             keystone_syntax: None,
+            last_exec_warning: None,
         };
         if let Ok((xmm, mxcsr)) = machine.read_xmm_state() {
             machine.previous_xmm = xmm;
@@ -1940,8 +1942,12 @@ impl<'a> Machine<'a> {
                 padded_reg_name.push(' ');
             }
 
-            let reg_val = self.reg_read_by_name(reg_name).unwrap();
-            let previous_reg_val = *self.previous_reg_value.get(reg_name).unwrap();
+            let reg_val = self.reg_read_by_name(reg_name).unwrap_or(0);
+            let previous_reg_val = self
+                .previous_reg_value
+                .get(reg_name)
+                .copied()
+                .unwrap_or(reg_val);
 
             let reg_val_str = match self.byte_size {
                 4 => format!("0x{:08x}", reg_val),
@@ -1981,6 +1987,10 @@ impl<'a> Machine<'a> {
         self.assembler.asm(input, address)
     }
 
+    pub fn take_exec_warning(&mut self) -> Option<String> {
+        self.last_exec_warning.take()
+    }
+
     /// Assemble with Keystone, reject silent 0-byte failures, and round-trip decode via `iced-x86`.
     pub fn asm_verified(&self, src: &str, address: u64) -> Result<VerifiedAsm, String> {
         if has_leading_colon_statement(src) {
@@ -1991,7 +2001,7 @@ impl<'a> Machine<'a> {
         }
         let encoded = self
             .asm(src.to_string(), address)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| format_keystone_error(e, self.syntax_name()))?;
         let hex = encoded.to_string();
 
         if encoded.bytes.is_empty() {
@@ -2048,14 +2058,22 @@ impl<'a> Machine<'a> {
         }
 
         let mut warning = None;
-        if !src.contains('\n') && !src.contains(';') && decoded_mnemonics.len() == 1 {
-            let raw_in = extract_mnemonic(src, true);
-            let raw_dec = &decoded_mnemonics[0];
-            if !raw_in.is_empty() && !mnemonics_match(&raw_in, raw_dec) {
-                warning = Some(format!(
-                    "mnemonic mismatch: input '{}' decoded as '{}'",
-                    raw_in, raw_dec
-                ));
+        if !src.contains('\n') {
+            let input_mnemonics: Vec<String> = src
+                .split(';')
+                .map(|stmt| extract_mnemonic(stmt, true))
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !input_mnemonics.is_empty() && input_mnemonics.len() == decoded_mnemonics.len() {
+                for (raw_in, raw_dec) in input_mnemonics.iter().zip(decoded_mnemonics.iter()) {
+                    if !mnemonics_match(raw_in, raw_dec) {
+                        warning = Some(format!(
+                            "mnemonic mismatch: input '{}' decoded as '{}'",
+                            raw_in, raw_dec
+                        ));
+                        break;
+                    }
+                }
             }
         }
 
@@ -2091,17 +2109,27 @@ impl<'a> Machine<'a> {
     }
 
     pub fn execute_instruction(&mut self, byte_arr: Vec<u8>) -> Result<(), String> {
+        self.last_exec_warning = None;
+        if byte_arr.is_empty() {
+            return Ok(());
+        }
         let offset = self.text_cursor;
         match &mut self.engine {
             ExecutionEngine::Unicorn(emu) => {
                 let address = offset as u64;
-                let _ = emu.mem_write(address, &byte_arr);
-                let _ = emu.emu_start(
-                    address,
-                    address + byte_arr.len() as u64,
-                    10 * SECOND_SCALE,
-                    1000,
-                );
+                let end = address + byte_arr.len() as u64;
+                emu.mem_write(address, &byte_arr)
+                    .map_err(|e| format!("unicorn mem_write failed: {:?}", e))?;
+                emu.emu_start(address, end, 10 * SECOND_SCALE, 1000)
+                    .map_err(|e| format!("unicorn emulation error: {:?}", e))?;
+                if let Ok(pc) = emu.pc_read()
+                    && pc != end
+                {
+                    self.last_exec_warning = Some(format!(
+                        "berhenti sebelum akhir di 0x{:x} (target 0x{:x}; mungkin batas 1000 instruksi / 10 detik, atau lompatan keluar)",
+                        pc, end
+                    ));
+                }
                 Ok(())
             }
             #[cfg(any(
@@ -2116,20 +2144,13 @@ impl<'a> Machine<'a> {
     /// Fast instructions complete immediately; blocking calls (e.g. `ReadFile` on stdin) return `Running`.
     pub fn start_execute_instruction(&mut self, byte_arr: Vec<u8>) -> StartExecResult {
         if byte_arr.is_empty() {
+            self.last_exec_warning = None;
             return StartExecResult::Immediate(Ok(()));
         }
         let offset = self.text_cursor;
         match &mut self.engine {
-            ExecutionEngine::Unicorn(emu) => {
-                let address = offset as u64;
-                let _ = emu.mem_write(address, &byte_arr);
-                let _ = emu.emu_start(
-                    address,
-                    address + byte_arr.len() as u64,
-                    10 * SECOND_SCALE,
-                    1000,
-                );
-                StartExecResult::Immediate(Ok(()))
+            ExecutionEngine::Unicorn(_) => {
+                StartExecResult::Immediate(self.execute_instruction(byte_arr))
             }
             #[cfg(any(
                 all(windows, target_arch = "x86_64"),
@@ -2188,15 +2209,14 @@ impl<'a> Machine<'a> {
     pub fn start_text_block(&mut self, lines: &[String]) -> Result<StartBlockResult, String> {
         let source = join_block_lines(lines);
         let primary_label = leading_label_name(lines);
-        let is_function = primary_label.is_some() && block_ends_with_ret(lines);
+        let is_function = block_ends_with_ret(lines);
 
         let entry_offset = self.text_cursor;
         let entry_addr = self.code_address();
         let encoded = self.asm_verified(&source, entry_addr)?;
         let hex = encoded.hex;
 
-        if is_function {
-            let name = primary_label.unwrap();
+        if is_function && let Some(name) = primary_label {
             let len = encoded.bytes.len();
             if let Err(err) = self.write_code_at(entry_offset, &encoded.bytes) {
                 return Ok(StartBlockResult::Immediate {
@@ -2251,15 +2271,14 @@ impl<'a> Machine<'a> {
     pub fn run_text_block(&mut self, lines: &[String]) -> Result<BlockResult, String> {
         let source = join_block_lines(lines);
         let primary_label = leading_label_name(lines);
-        let is_function = primary_label.is_some() && block_ends_with_ret(lines);
+        let is_function = block_ends_with_ret(lines);
 
         let entry_offset = self.text_cursor;
         let entry_addr = self.code_address();
         let encoded = self.asm_verified(&source, entry_addr)?;
         let hex = encoded.hex;
 
-        if is_function {
-            let name = primary_label.unwrap();
+        if is_function && let Some(name) = primary_label {
             let len = encoded.bytes.len();
             if let Err(err) = self.write_code_at(entry_offset, &encoded.bytes) {
                 return Ok(BlockResult::Executed {
@@ -2298,6 +2317,8 @@ impl<'a> Machine<'a> {
     pub fn write_instruction(&mut self, byte_arr: Vec<u8>) {
         if let Err(err) = self.execute_instruction(byte_arr) {
             println!("execution error: {}", err);
+        } else if let Some(warn) = self.take_exec_warning() {
+            println!("execution warning: {}", warn);
         }
     }
 
@@ -2500,8 +2521,7 @@ impl<'a> Machine<'a> {
     }
 
     fn print_flags(&self, flag_val: u64) {
-        let flag_names = ["cf", "pf", "af", "zf", "sf", "tf", "if", "df", "of", "ac"];
-        let name_to_bit = [
+        const FLAGS: &[(&str, u64)] = &[
             ("cf", 0),
             ("pf", 2),
             ("af", 4),
@@ -2512,13 +2532,10 @@ impl<'a> Machine<'a> {
             ("df", 10),
             ("of", 11),
             ("ac", 18),
-        ]
-        .into_iter()
-        .collect::<HashMap<_, _>>();
+        ];
 
-        for flag_name in flag_names {
-            let bit_pos = name_to_bit.get(flag_name).unwrap();
-            let flag_val = flag_val >> (*bit_pos as u64) & 1;
+        for &(flag_name, bit_pos) in FLAGS {
+            let flag_val = (flag_val >> bit_pos) & 1;
             match flag_val {
                 0 => print!("{}({}) ", flag_name, flag_val),
                 1 => print!("{} ", Blue.paint(format!("{}({})", flag_name, flag_val))),
@@ -2586,6 +2603,31 @@ fn parse_u128_literal(token: &str) -> Result<u128, String> {
     clean
         .parse::<u128>()
         .map_err(|_| format!("invalid 128-bit value '{}'", token))
+}
+
+fn format_keystone_error(err: keystone::Error, syntax: &str) -> String {
+    let hint = match err {
+        Error::ASM_INVALIDOPERAND => {
+            if syntax == "intel" {
+                "operand tidak valid (di sintaks Intel, ukuran memori butuh e.g. 'qword ptr [rsp+32]')"
+            } else {
+                "operand tidak valid untuk instruksi atau mode saat ini"
+            }
+        }
+        Error::ASM_MNEMONICFAIL => "mnemonic instruksi tidak dikenal atau tidak valid di mode ini",
+        Error::ASM_SYMBOL_MISSING => {
+            "simbol atau label belum terdefinisi (tambahkan bagian static / label lebih dulu)"
+        }
+        Error::ASM_EXPR_TOKEN | Error::ASM_TOKEN_INVALID => {
+            "token atau ekspresi tidak valid (periksa sintaks / tanda kutip / literal hex 0x..)"
+        }
+        Error::ASM_EXPR_BRACKET | Error::ASM_RPAREN => {
+            "kurung memori `[` / `]` atau `(` / `)` tidak seimbang atau tidak valid"
+        }
+        Error::ASM_VARIANT_INVALID => "varian instruksi tidak didukung pada arsitektur ini",
+        _ => return format!("{:?}", err),
+    };
+    format!("{} ({:?})", hint, err)
 }
 
 fn extract_mnemonic(text: &str, strip_labels: bool) -> String {
@@ -3590,5 +3632,46 @@ mod tests {
             let _ = m.write_reg_from_str(c, c);
             let _ = crate::engine::statics::parse_stdin_command(c);
         }
+    }
+
+    #[test]
+    fn test_unicorn_error_and_pc_warning() {
+        let mut m = Machine::new_from_arch("x32").expect("init x32");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        let unmapped = m
+            .asm_verified("mov eax, dword ptr [0x70000000]", m.code_address())
+            .unwrap();
+        let err = m.execute_instruction(unmapped.bytes).unwrap_err();
+        assert!(err.contains("unicorn emulation error"));
+
+        // `jmp $` (EB FE): exceeds Unicorn's 1000-instruction step budget without faulting.
+        assert!(m.execute_instruction(vec![0xeb, 0xfe]).is_ok());
+        assert!(m.take_exec_warning().is_some());
+    }
+
+    #[test]
+    fn test_keystone_friendly_error_and_multi_stmt_mnemonic() {
+        let m = Machine::new_from_arch("x64").expect("init x64");
+        let err_op = m
+            .asm_verified("mov rax, qword ptr [rsp+], 1", m.code_address())
+            .unwrap_err();
+        assert!(err_op.contains("operand") || err_op.contains("kurung"));
+
+        let err_sym = m
+            .asm_verified("mov rax, undefined_symbol_xyz", m.code_address())
+            .unwrap_err();
+        assert!(err_sym.contains("simbol") || err_sym.contains("ASM_SYMBOL_MISSING"));
+
+        let err_mn = m
+            .asm_verified("definitely_not_an_insn rax, 1", m.code_address())
+            .unwrap_err();
+        assert!(err_mn.contains("mnemonic") || err_mn.contains("ASM_MNEMONICFAIL"));
+
+        let multi = m
+            .asm_verified("mov rax, 1; add rax, 2", m.code_address())
+            .unwrap();
+        assert!(multi.warning.is_none());
     }
 }
