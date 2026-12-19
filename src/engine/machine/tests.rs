@@ -1065,3 +1065,35 @@ fn test_native_win_top_level_ret_exits_with_eax() {
         err
     );
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn test_native_win_named_cpu_exceptions() {
+    let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+        .expect("spawn native win64 child");
+
+    let av_enc = m
+        .asm_verified("mov rax, qword ptr [0]", m.code_address())
+        .expect("assemble null deref");
+    let av_err = m.execute_instruction(av_enc.bytes).unwrap_err();
+    assert!(
+        av_err.contains("ACCESS_VIOLATION")
+            && av_err.contains("0xc0000005")
+            && av_err.contains("read at 0x0000000000000000"),
+        "unexpected AV error: {}",
+        av_err
+    );
+
+    let div_enc = m
+        .asm_verified(
+            "xor edx, edx; xor eax, eax; xor ecx, ecx; div ecx",
+            m.code_address(),
+        )
+        .expect("assemble div by zero");
+    let div_err = m.execute_instruction(div_enc.bytes).unwrap_err();
+    assert!(
+        div_err.contains("INT_DIVIDE_BY_ZERO (#DE)") && div_err.contains("0xc0000094"),
+        "unexpected div0 error: {}",
+        div_err
+    );
+}
