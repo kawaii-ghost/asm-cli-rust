@@ -7,7 +7,7 @@ use unicorn_engine::{RegisterX86, Unicorn};
 
 use super::cpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use super::native_unix::NativeUnix64;
+use super::native_unix::{EpollEvent, EpollNotifier, NativeUnix64};
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::native_win::{ExportedSymbol, IocpEvent, IocpNotifier, NativeWin64};
 use super::statics::{
@@ -1607,6 +1607,22 @@ impl<'a> Machine<'a> {
     pub fn wait_iocp_event(&mut self, timeout_ms: u32) -> Option<IocpEvent> {
         match &mut self.engine {
             ExecutionEngine::Native(native) => native.wait_iocp_event(timeout_ms),
+            ExecutionEngine::Unicorn(_) => None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn epoll_notifier(&self) -> Option<EpollNotifier> {
+        match &self.engine {
+            ExecutionEngine::Native(native) => Some(native.epoll_notifier()),
+            ExecutionEngine::Unicorn(_) => None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn wait_epoll_event(&mut self, timeout_ms: i32) -> Option<EpollEvent> {
+        match &mut self.engine {
+            ExecutionEngine::Native(native) => native.wait_epoll_event(timeout_ms),
             ExecutionEngine::Unicorn(_) => None,
         }
     }
