@@ -89,6 +89,14 @@ pub struct RegisterSnapshot {
 }
 
 #[derive(Clone, Debug)]
+pub struct WatchValue {
+    pub expr: String,
+    pub display: String,
+    pub raw: Option<u64>,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct XmmEntry {
     pub name: &'static str,
     pub value: u128,
@@ -620,10 +628,15 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    pub fn syntax_name(&self) -> &str {
+        self.keystone_syntax.as_deref().unwrap_or("intel")
+    }
+
     pub fn set_syntax_by_name(&mut self, name: &str) -> Result<(), MachineError> {
         let lower = name.to_ascii_lowercase();
         let val = match lower.as_str() {
             "intel" => {
+                self.assembler = Self::init_keystone(self.cpu.0, self.cpu.1)?;
                 self.keystone_syntax = None;
                 return Ok(());
             }
@@ -821,6 +834,41 @@ impl<'a> Machine<'a> {
         }
         *self = fresh;
         Ok(())
+    }
+
+    pub fn evaluate_watch_expr(&self, expr: &str) -> Result<(u64, String), String> {
+        let t = expr.trim();
+        if t.is_empty() {
+            return Err("empty watch expression".to_string());
+        }
+        let val = if let Some(inner) = t
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .or_else(|| t.strip_prefix('*'))
+        {
+            let addr = self.resolve_expr_u64(inner)?;
+            let bytes = self
+                .read_mem(addr, self.byte_size)
+                .map_err(|e| format!("failed to read memory at 0x{:x}: {:?}", addr, e))?;
+            match self.byte_size {
+                4 => u32::from_le_bytes(bytes.try_into().map_err(|_| "short read".to_string())?)
+                    as u64,
+                8 => u64::from_le_bytes(bytes.try_into().map_err(|_| "short read".to_string())?),
+                _ => return Err("unsupported word size".to_string()),
+            }
+        } else {
+            self.resolve_expr_u64(t)?
+        };
+        let hex_val = match self.byte_size {
+            4 => format!("0x{:08x}", val),
+            _ => format!("0x{:016x}", val),
+        };
+        let display = if let Some(ann) = self.annotate_address(val) {
+            format!("{} ({})", hex_val, ann)
+        } else {
+            hex_val
+        };
+        Ok((val, display))
     }
 
     pub fn resolve_expr_u64(&self, token: &str) -> Result<u64, String> {
@@ -3419,5 +3467,112 @@ mod tests {
         let undone = m.capture_ymm();
         assert_eq!(undone.regs[0].value, [0u8; 32]);
         assert_eq!(undone.regs[1].value, [0u8; 32]);
+    }
+
+    #[test]
+    fn test_syntax_switch_roundtrip() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        assert_eq!(m.syntax_name(), "intel");
+        m.set_syntax_by_name("att").expect("switch to att");
+        assert_eq!(m.syntax_name(), "att");
+        // Keystone switches non-Intel syntax options to radix 16 internally; use explicit 0x prefix.
+        let att_enc = m
+            .asm_verified("movq $0x2a, %rax", m.code_address())
+            .unwrap();
+        m.execute_instruction(att_enc.bytes).unwrap();
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 42);
+
+        m.set_syntax_by_name("intel").expect("switch back to intel");
+        assert_eq!(m.syntax_name(), "intel");
+        let intel_enc = m.asm_verified("mov rax, 10", m.code_address()).unwrap();
+        m.execute_instruction(intel_enc.bytes).unwrap();
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
+
+        assert!(m.set_syntax_by_name("invalid_syntax").is_err());
+    }
+
+    #[test]
+    fn test_watch_expression_direct_and_deref() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        m.apply_directive("section .data").unwrap();
+        let val_addr = match m.apply_directive("val dq 0x1234").unwrap() {
+            DirectiveOutcome::AllocatedData { address, .. } => address,
+            other => panic!("unexpected outcome: {:?}", other),
+        };
+        m.apply_directive("section .text").unwrap();
+        m.reg_write_by_name("rax", 0x99).unwrap();
+        m.reg_write_by_name("rbx", val_addr).unwrap();
+
+        let (v_rax, s_rax) = m.evaluate_watch_expr("rax").unwrap();
+        assert_eq!(v_rax, 0x99);
+        assert!(s_rax.contains("0x0000000000000099"));
+
+        let (v_sym, s_sym) = m.evaluate_watch_expr("val").unwrap();
+        assert_eq!(v_sym, val_addr);
+        assert!(s_sym.contains("val"));
+
+        let (v_deref, _) = m.evaluate_watch_expr("[val]").unwrap();
+        assert_eq!(v_deref, 0x1234);
+
+        let (v_star, _) = m.evaluate_watch_expr("*rbx").unwrap();
+        assert_eq!(v_star, 0x1234);
+
+        assert!(m.evaluate_watch_expr("").is_err());
+        assert!(m.evaluate_watch_expr("   ").is_err());
+        assert!(m.evaluate_watch_expr("nonexistent_sym").is_err());
+        assert!(m.evaluate_watch_expr("[0xdeadbeef_deadbeef]").is_err());
+    }
+
+    #[test]
+    fn test_parser_fuzz_edge_cases() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        let huge = "A".repeat(2048);
+        let huge_hex = format!("0x{}", "f".repeat(300));
+        let cases = [
+            "",
+            "   ",
+            "\t\r\n",
+            ":",
+            ":::",
+            ":xmm",
+            ":stdin",
+            ":stdin \"unterminated",
+            ":stdin `\\xZZ`",
+            "0x",
+            "0xZZZ",
+            "-",
+            "--1",
+            "[]",
+            "[",
+            "*",
+            "🚀🔥日本語",
+            "mov rax, ; :bad",
+            "db \"unterminated",
+            "resb -1",
+            "times 999999999 db 0",
+            "foo equ 1 / 0",
+            huge.as_str(),
+            huge_hex.as_str(),
+        ];
+
+        for c in cases {
+            let _ = m.resolve_expr_u64(c);
+            let _ = m.evaluate_watch_expr(c);
+            let _ = parse_vec_literal::<32>(c);
+            let _ = parse_vec_literal::<64>(c);
+            let _ = has_leading_colon_statement(c);
+            let _ = m.apply_directive(c);
+            let _ = m.write_reg_from_str(c, c);
+            let _ = crate::engine::statics::parse_stdin_command(c);
+        }
     }
 }

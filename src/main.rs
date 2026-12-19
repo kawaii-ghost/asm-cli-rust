@@ -14,7 +14,6 @@ mod tui;
 
 #[derive(clap::ValueEnum, Clone, Debug, PartialEq)]
 #[allow(clippy::upper_case_acronyms)]
-
 enum AssemblerSyntax {
     INTEL,
     ATT,
@@ -154,12 +153,14 @@ fn parse_reg_assignment(rest: &str) -> Result<(String, String), String> {
 }
 
 /// Process a single top-level line in the plain REPL. Returns `true` if the REPL should exit.
+#[allow(clippy::too_many_arguments)]
 fn handle_plain_top_level_line(
     m: &mut Machine<'_>,
     line: &str,
     pending_block: &mut Option<PendingBlock>,
     section_scope: &mut Option<SectionScope>,
     session_lines: &mut Vec<String>,
+    watches: &mut Vec<String>,
     allow_load: bool,
     stdout: &mut io::Stdout,
 ) -> bool {
@@ -225,6 +226,7 @@ fn handle_plain_top_level_line(
                 *pending_block = None;
                 *section_scope = None;
                 session_lines.clear();
+                watches.clear();
                 println!("[reset] session restarted");
                 m.print_register();
                 m.print_stack();
@@ -373,6 +375,7 @@ fn handle_plain_top_level_line(
                                         pending_block,
                                         section_scope,
                                         session_lines,
+                                        watches,
                                         false,
                                         stdout,
                                     ) {
@@ -391,6 +394,7 @@ fn handle_plain_top_level_line(
                             pending_block,
                             section_scope,
                             session_lines,
+                            watches,
                             false,
                             stdout,
                         ) {
@@ -426,11 +430,81 @@ fn handle_plain_top_level_line(
     if matches!(trimmed, ":q" | ":quit" | ":exit") {
         return true;
     }
+    if let Some(rest) = trimmed.strip_prefix(":syntax")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let name = rest.trim();
+        if name.is_empty() {
+            println!(
+                "[syntax] current: {} (options: intel, nasm, att, gas, masm)",
+                m.syntax_name()
+            );
+        } else {
+            match m.set_syntax_by_name(name) {
+                Ok(()) => println!("[syntax] switched to {}", m.syntax_name()),
+                Err(e) => println!(
+                    "syntax error ('{}'): {:?} (options: intel, nasm, att, gas, masm)",
+                    name, e
+                ),
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":watch")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let expr = rest.trim();
+        if expr.is_empty() {
+            if watches.is_empty() {
+                println!(
+                    "usage: :watch <reg|sym|addr|[addr]|*reg> (remove with :unwatch <expr|all>)"
+                );
+            } else {
+                for w in watches.iter() {
+                    match m.evaluate_watch_expr(w) {
+                        Ok((_, display)) => println!("[watch] {} = {}", w, display),
+                        Err(err) => println!("[watch] {} = <err: {}>", w, err),
+                    }
+                }
+            }
+        } else {
+            match m.evaluate_watch_expr(expr) {
+                Ok((_, display)) => {
+                    if !watches.iter().any(|e| e == expr) {
+                        watches.push(expr.to_string());
+                    }
+                    println!("[watch] {} = {}", expr, display);
+                }
+                Err(err) => println!("watch error: {}", err),
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":unwatch")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let target = rest.trim();
+        if target.is_empty() {
+            println!("usage: :unwatch <expr|all>");
+        } else if target.eq_ignore_ascii_case("all") {
+            watches.clear();
+            println!("[unwatch] cleared all watches");
+        } else {
+            let before = watches.len();
+            watches.retain(|e| e != target);
+            if watches.len() < before {
+                println!("[unwatch] removed '{}'", target);
+            } else {
+                println!("watch '{}' not found", target);
+            }
+        }
+        return false;
+    }
     if trimmed.starts_with(':') {
         let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
         let msg = m.unsupported_simd_command_message(cmd).unwrap_or_else(|| {
             format!(
-                "unknown command '{}' (available: :xmm, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :q)",
+                "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :q)",
                 cmd
             )
         });
@@ -539,6 +613,16 @@ fn handle_plain_top_level_line(
             }
             m.print_register();
             m.print_stack();
+            if !watches.is_empty() {
+                let mut parts = Vec::with_capacity(watches.len());
+                for w in watches.iter() {
+                    match m.evaluate_watch_expr(w) {
+                        Ok((_, display)) => parts.push(format!("{}={}", w, display)),
+                        Err(err) => parts.push(format!("{}=<err: {}>", w, err)),
+                    }
+                }
+                println!("[watch] {}", parts.join("  "));
+            }
         }
         Err(e) => println!("failed to assemble, err: {}", e),
     }
@@ -555,6 +639,7 @@ fn run_plain_repl(m: &mut Machine<'_>) {
     let mut pending_block: Option<PendingBlock> = None;
     let mut section_scope: Option<SectionScope> = None;
     let mut session_lines: Vec<String> = Vec::new();
+    let mut watches: Vec<String> = Vec::new();
     for line_res in stdin.lock().lines() {
         let prompt = if pending_block.is_some() || section_scope.is_some() {
             "... "
@@ -585,6 +670,7 @@ fn run_plain_repl(m: &mut Machine<'_>) {
                                 &mut pending_block,
                                 &mut section_scope,
                                 &mut session_lines,
+                                &mut watches,
                                 true,
                                 &mut stdout,
                             ) {
@@ -604,6 +690,7 @@ fn run_plain_repl(m: &mut Machine<'_>) {
                     &mut pending_block,
                     &mut section_scope,
                     &mut session_lines,
+                    &mut watches,
                     true,
                     &mut stdout,
                 ) {

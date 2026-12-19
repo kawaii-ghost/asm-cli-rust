@@ -33,10 +33,10 @@ impl XStateLayout {
         if !has_avx && !has_avx512 {
             return Self::default();
         }
-        let leaf0 = unsafe { std::arch::x86_64::__cpuid_count(0x0D, 0) };
+        let leaf0 = std::arch::x86_64::__cpuid_count(0x0D, 0);
         let total_size = (leaf0.ebx as usize).max(576);
         let query_comp = |subleaf: u32, min_size: usize| -> Option<usize> {
-            let res = unsafe { std::arch::x86_64::__cpuid_count(0x0D, subleaf) };
+            let res = std::arch::x86_64::__cpuid_count(0x0D, subleaf);
             let sz = res.eax as usize;
             let off = res.ebx as usize;
             if sz >= min_size && off >= 576 && off + min_size <= total_size {
