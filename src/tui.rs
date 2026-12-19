@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::engine::machine::{
     ExecPoll, Machine, RegisterSnapshot, RunningExecution, StackSnapshot, StartBlockResult,
-    StartExecResult, XmmSnapshot, YmmSnapshot, ZmmSnapshot, format_vec_hex,
+    StartExecResult, WatchValue, XmmSnapshot, YmmSnapshot, ZmmSnapshot, format_vec_hex,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::engine::native_win::{IocpEvent, IocpNotifier};
@@ -66,6 +66,8 @@ struct TuiApp {
     ymm: YmmSnapshot,
     zmm: ZmmSnapshot,
     simd_view: SimdView,
+    watches: Vec<(String, Option<u64>)>,
+    watch_display: Vec<WatchValue>,
     stack: StackSnapshot,
     logs: Vec<LogLine>,
     log_scroll_from_bottom: usize,
@@ -118,6 +120,8 @@ impl TuiApp {
             ymm,
             zmm,
             simd_view: SimdView::None,
+            watches: Vec::new(),
+            watch_display: Vec::new(),
             stack,
             logs,
             log_scroll_from_bottom: 0,
@@ -147,6 +151,31 @@ impl TuiApp {
         if machine.supports_zmm() {
             self.zmm = machine.capture_zmm();
         }
+        let mut watch_display = Vec::with_capacity(self.watches.len());
+        for (expr, prev_raw) in &mut self.watches {
+            match machine.evaluate_watch_expr(expr) {
+                Ok((val, display)) => {
+                    let changed = prev_raw.is_some_and(|p| p != val);
+                    *prev_raw = Some(val);
+                    watch_display.push(WatchValue {
+                        expr: expr.clone(),
+                        display,
+                        raw: Some(val),
+                        changed,
+                    });
+                }
+                Err(err) => {
+                    *prev_raw = None;
+                    watch_display.push(WatchValue {
+                        expr: expr.clone(),
+                        display: format!("<err: {}>", err),
+                        raw: None,
+                        changed: false,
+                    });
+                }
+            }
+        }
+        self.watch_display = watch_display;
         self.stack = machine.capture_stack(8);
     }
 
@@ -378,6 +407,9 @@ impl TuiApp {
             ":xmm",
             ":ymm",
             ":zmm",
+            ":syntax",
+            ":watch",
+            ":unwatch",
             ":undo",
             ":reset",
             ":save",
@@ -648,6 +680,7 @@ impl TuiApp {
                         self.queued_replay = None;
                         self.session_lines.clear();
                         self.console_lines.clear();
+                        self.watches.clear();
                         self.refresh_snapshots(machine);
                         self.push_log(LogKind::Info, "[reset] session restarted");
                     }
@@ -855,13 +888,120 @@ impl TuiApp {
             return;
         }
 
+        if let Some(rest) = trimmed.strip_prefix(":syntax")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let name = rest.trim();
+            if name.is_empty() {
+                self.push_log(
+                    LogKind::Info,
+                    format!(
+                        "[syntax] current: {} (options: intel, nasm, att, gas, masm)",
+                        machine.syntax_name()
+                    ),
+                );
+            } else {
+                match machine.set_syntax_by_name(name) {
+                    Ok(()) => {
+                        self.syntax_label = machine.syntax_name().to_ascii_uppercase();
+                        self.push_log(
+                            LogKind::Info,
+                            format!("[syntax] switched to {}", machine.syntax_name()),
+                        );
+                    }
+                    Err(e) => {
+                        self.push_log(
+                            LogKind::Error,
+                            format!(
+                                "syntax error ('{}'): {:?} (options: intel, nasm, att, gas, masm)",
+                                name, e
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(":watch")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let expr = rest.trim();
+            if expr.is_empty() {
+                if self.watch_display.is_empty() {
+                    self.push_log(
+                        LogKind::Info,
+                        "usage: :watch <reg|sym|addr|[addr]|*reg> (remove with :unwatch <expr|all>)",
+                    );
+                } else {
+                    let lines: Vec<String> = self
+                        .watch_display
+                        .iter()
+                        .map(|w| format!("[watch] {} = {}", w.expr, w.display))
+                        .collect();
+                    for line in lines {
+                        self.push_log(LogKind::Info, line);
+                    }
+                }
+            } else {
+                match machine.evaluate_watch_expr(expr) {
+                    Ok((val, display)) => {
+                        if let Some(existing) = self.watches.iter_mut().find(|(e, _)| e == expr) {
+                            existing.1 = Some(val);
+                        } else {
+                            self.watches.push((expr.to_string(), Some(val)));
+                        }
+                        self.refresh_snapshots(machine);
+                        self.push_log(LogKind::Info, format!("[watch] {} = {}", expr, display));
+                    }
+                    Err(err) => self.push_log(LogKind::Error, format!("watch error: {}", err)),
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(":unwatch")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let target = rest.trim();
+            if target.is_empty() {
+                self.push_log(LogKind::Error, "usage: :unwatch <expr|all>");
+            } else if target.eq_ignore_ascii_case("all") {
+                self.watches.clear();
+                self.refresh_snapshots(machine);
+                self.push_log(LogKind::Info, "[unwatch] cleared all watches");
+            } else {
+                let before = self.watches.len();
+                self.watches.retain(|(e, _)| e != target);
+                self.refresh_snapshots(machine);
+                if self.watches.len() < before {
+                    self.push_log(LogKind::Info, format!("[unwatch] removed '{}'", target));
+                } else {
+                    self.push_log(LogKind::Error, format!("watch '{}' not found", target));
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         if trimmed.starts_with(':') {
             let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
             let msg = machine
                 .unsupported_simd_command_message(cmd)
                 .unwrap_or_else(|| {
                     format!(
-                        "unknown command '{}' (available: :xmm, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :clear, :q)",
+                        "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :clear, :q)",
                         cmd
                     )
                 });
@@ -1151,7 +1291,8 @@ impl TuiApp {
 
     fn draw(&self, frame: &mut Frame<'_>, machine: &Machine<'_>) {
         let area = frame.area();
-        let reg_height = (self.regs.rows.len() as u16 + 3).clamp(6, 12);
+        let watch_extra = u16::from(!self.watch_display.is_empty());
+        let reg_height = (self.regs.rows.len() as u16 + 3 + watch_extra).clamp(6, 13);
         let xmm_cols = if area.width >= 170 { 4 } else { 2 };
         let ymm_cols = if area.width >= 160 { 2 } else { 1 };
         let max_simd_height = area.height.saturating_sub(reg_height + 12);
@@ -1255,6 +1396,27 @@ impl TuiApp {
             flag_spans.push(Span::styled(text, style));
         }
         reg_lines.push(Line::from(flag_spans));
+
+        if !self.watch_display.is_empty() {
+            let mut watch_spans = vec![Span::styled("watch: ", Style::default().fg(Color::Yellow))];
+            for w in &self.watch_display {
+                let val_style = if w.changed {
+                    Style::default()
+                        .fg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD)
+                } else if w.raw.is_none() {
+                    Style::default().fg(Color::LightRed)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                watch_spans.push(Span::styled(
+                    format!("{}=", w.expr),
+                    Style::default().fg(Color::DarkGray),
+                ));
+                watch_spans.push(Span::styled(format!("{}  ", w.display), val_style));
+            }
+            reg_lines.push(Line::from(watch_spans));
+        }
 
         let regs_widget =
             Paragraph::new(reg_lines).block(Block::default().borders(Borders::ALL).title(
