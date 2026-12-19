@@ -552,12 +552,20 @@ impl<'a> Machine<'a> {
         arch: cpu::Arch,
         mode: cpu::Mode,
     ) -> Result<keystone::Keystone, MachineError> {
-        // Workaround for an upstream Keystone C++ bug: `MCAsmInfo::MCAsmInfo()` leaves
-        // `MCAsmInfo::Radix` uninitialized. After another `Keystone` instance sets radix=16
-        // via `ks_option` and is dropped, the heap allocator can recycle that chunk for a
-        // new `MCAsmInfo`, causing a fresh Intel-mode instance to inherit radix=16.
-        // Probe with `mov eax, 10` (`b8 0a 00 00 00` in decimal vs `b8 10 00 00 00` in hex)
-        // while keeping any poisoned instances alive until a clean one is allocated.
+        // Serialize Keystone initialization process-wide:
+        // 1. Upstream `InitKs()` (`ks.cpp`) uses an unsynchronized `static bool initialized`
+        //    to register targets in LLVM's global `TargetRegistry::FirstTarget` linked list.
+        //    Concurrent `Keystone::new()` calls at startup race and create a cycle in
+        //    `FirstTarget`, causing `GetTarget()` to loop forever.
+        // 2. Upstream `MCAsmInfo::MCAsmInfo()` leaves `MCAsmInfo::Radix` uninitialized.
+        //    After another `Keystone` instance sets radix=16 via `ks_option` and is dropped,
+        //    the allocator can recycle that chunk for a new `MCAsmInfo`, causing a fresh
+        //    Intel-mode instance to inherit radix=16. Probe with `mov eax, 10` (`b8 0a ...`
+        //    in decimal vs `b8 10 ...` in hex) while holding poisoned instances until a clean
+        //    one is allocated.
+        static KEYSTONE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = KEYSTONE_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let mut poisoned = Vec::new();
         for _ in 0..64 {
             let ks = keystone::Keystone::new(arch.into(), mode.into())
