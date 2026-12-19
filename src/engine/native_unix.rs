@@ -598,7 +598,10 @@ impl NativeUnix64 {
             return Err("child stdin pipe is not open".to_string());
         }
         if let Some(code) = self.exited {
-            return Err(format!("child process already exited (code {})", code));
+            return Err(format!(
+                "child process already exited (code {}); type ':reset' to restart",
+                code
+            ));
         }
         let mut total = 0usize;
         while total < data.len() {
@@ -643,7 +646,10 @@ impl NativeUnix64 {
 
     pub fn start_execute_at(&mut self, offset: usize, bytes: &[u8]) -> Result<u64, String> {
         if let Some(code) = self.exited {
-            return Err(format!("child process already exited (code {})", code));
+            return Err(format!(
+                "child process already exited (code {}); type ':reset' to restart",
+                code
+            ));
         }
         if offset
             .checked_add(bytes.len() + 1)
@@ -743,7 +749,10 @@ impl NativeUnix64 {
 
     pub fn execute_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         if let Some(code) = self.exited {
-            return Err(format!("child process already exited (code {})", code));
+            return Err(format!(
+                "child process already exited (code {}); type ':reset' to restart",
+                code
+            ));
         }
         if bytes.is_empty() {
             return Ok(());
@@ -1574,9 +1583,11 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
     initial_regs.r13 = 0;
     initial_regs.r14 = 0;
     initial_regs.r15 = 0;
-    let aligned_rsp = (initial_regs.rsp & !0xFu64).saturating_sub(0x80);
-    initial_regs.rsp = aligned_rsp;
-    initial_regs.rbp = aligned_rsp;
+    // Follow System V AMD64 function-entry ABI (`RSP % 16 == 8`, matching entry to `main`
+    // after a `call`) so standard prologues align RSP to 16 bytes before calling functions.
+    let frame_base = (initial_regs.rsp & !0xFu64).saturating_sub(0x80);
+    initial_regs.rsp = frame_base.saturating_sub(8);
+    initial_regs.rbp = frame_base;
     initial_regs.rip = code_base;
     initial_regs.orig_rax = u64::MAX;
     ptrace_set_regs(child_pid, &initial_regs)?;
@@ -1766,7 +1777,10 @@ fn tracer_thread_main(
                     let code = libc::WEXITSTATUS(status);
                     child_exited = true;
                     ExecCompletion {
-                        result: Err(format!("child process exited with code {}", code)),
+                        result: Err(format!(
+                            "child process exited with code {} (type ':reset' to restart)",
+                            code
+                        )),
                         regs: last_regs,
                         fpregs: last_fpregs,
                         xstate: last_xstate.clone(),
@@ -1777,7 +1791,10 @@ fn tracer_thread_main(
                     let sig = libc::WTERMSIG(status);
                     child_exited = true;
                     ExecCompletion {
-                        result: Err(format!("child process terminated by signal {}", sig)),
+                        result: Err(format!(
+                            "child process terminated by signal {} (type ':reset' to restart)",
+                            sig
+                        )),
                         regs: last_regs,
                         fpregs: last_fpregs,
                         xstate: last_xstate.clone(),

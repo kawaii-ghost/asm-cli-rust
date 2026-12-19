@@ -527,6 +527,7 @@ pub struct NativeWin64 {
     interrupt_flag: Arc<AtomicBool>,
     pid: u32,
     code_base: u64,
+    ret_exit_stub: Option<u64>,
     exports: Vec<ExportedSymbol>,
     export_map: HashMap<&'static str, usize>,
     last_ctx: AlignedContext,
@@ -732,6 +733,7 @@ impl NativeWin64 {
             interrupt_flag,
             pid: init.pid,
             code_base: 0,
+            ret_exit_stub: None,
             exports: Vec::new(),
             export_map: HashMap::new(),
             last_ctx: init.initial_ctx,
@@ -805,11 +807,17 @@ impl NativeWin64 {
             ctx.R13 = 0;
             ctx.R14 = 0;
             ctx.R15 = 0;
-            // Align RSP to 16-byte boundary with headroom below initial loader frame.
-            let aligned_rsp = (ctx.Rsp & !0xFu64).saturating_sub(0x80);
-            ctx.Rsp = aligned_rsp;
-            ctx.Rbp = aligned_rsp;
+            // Follow Microsoft x64 function-entry ABI (`RSP % 16 == 8`, matching entry to `main`
+            // after a `call`) so standard prologues like `sub rsp, 40` or `push rbp; mov rbp, rsp;
+            // sub rsp, 32` align RSP to 16 bytes before calling Win32 APIs (e.g. `ExitProcess`).
+            let frame_base = (ctx.Rsp & !0xFu64).saturating_sub(0x80);
+            ctx.Rsp = frame_base.saturating_sub(8);
+            ctx.Rbp = frame_base;
             ctx.Rip = instance.code_base;
+        }
+        let initial_rsp = instance.last_ctx.0.Rsp;
+        if let Some(stub_addr) = instance.ret_exit_stub {
+            instance.write_remote(initial_rsp, &stub_addr.to_le_bytes())?;
         }
         instance.apply_context()?;
 
@@ -1035,7 +1043,10 @@ impl NativeWin64 {
             return Err("child stdin pipe is not open".to_string());
         }
         if let Some(code) = self.exited {
-            return Err(format!("child process already exited (code {})", code));
+            return Err(format!(
+                "child process already exited (code {}); type ':reset' to restart",
+                code
+            ));
         }
         let mut total = 0usize;
         while total < data.len() {
@@ -1088,7 +1099,10 @@ impl NativeWin64 {
 
     pub fn start_execute_at(&mut self, offset: usize, bytes: &[u8]) -> Result<u64, String> {
         if let Some(code) = self.exited {
-            return Err(format!("child process already exited (code {})", code));
+            return Err(format!(
+                "child process already exited (code {}); type ':reset' to restart",
+                code
+            ));
         }
         if offset
             .checked_add(bytes.len() + 1)
@@ -1193,7 +1207,10 @@ impl NativeWin64 {
 
     pub fn execute_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         if let Some(code) = self.exited {
-            return Err(format!("child process already exited (code {})", code));
+            return Err(format!(
+                "child process already exited (code {}); type ':reset' to restart",
+                code
+            ));
         }
         if bytes.is_empty() {
             return Ok(());
@@ -1491,6 +1508,25 @@ impl NativeWin64 {
                     trampoline_addr: tramp_addr,
                 });
             }
+        }
+
+        // Append a top-level `ret` exit stub in the same RX trampoline page so returning from
+        // top-level code (like `main` returning to `BaseThreadInitThunk`) exits cleanly with `eax`:
+        //   mov ecx, eax        ; 89 C1       (exit code from EAX)
+        //   sub rsp, 0x20       ; 48 83 EC 20 (shadow space; RSP is 16-byte aligned after `ret`)
+        //   call ExitProcess    ; E8 <rel32>  (via local trampoline)
+        //   int3                ; CC          (unreachable sentinel)
+        if let Some(&exit_idx) = self.export_map.get("ExitProcess") {
+            let exit_tramp = self.exports[exit_idx].trampoline_addr;
+            let stub_addr = trampoline_base + tramp_bytes.len() as u64;
+            let call_next_rip = stub_addr + 2 + 4 + 5;
+            let call_rel32 = (exit_tramp as i64 - call_next_rip as i64) as i32;
+            tramp_bytes.extend_from_slice(&[0x89, 0xC1]);
+            tramp_bytes.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]);
+            tramp_bytes.push(0xE8);
+            tramp_bytes.extend_from_slice(&call_rel32.to_le_bytes());
+            tramp_bytes.push(0xCC);
+            self.ret_exit_stub = Some(stub_addr);
         }
 
         if !iat_bytes.is_empty() {
@@ -1933,7 +1969,7 @@ fn debugger_thread_main(
                             }
                             break ExecCompletion {
                                 result: Err(format!(
-                                    "child process exited with code {}",
+                                    "child process exited with code {} (type ':reset' to restart)",
                                     exit_code
                                 )),
                                 ctx,
