@@ -92,6 +92,82 @@ fn last_win32_err() -> u32 {
     unsafe { GetLastError() }
 }
 
+fn format_win32_error(code: u32) -> String {
+    std::io::Error::from_raw_os_error(code as i32).to_string()
+}
+
+fn last_win32_error_msg() -> String {
+    format_win32_error(last_win32_err())
+}
+
+fn win32_exception_name(code: u32) -> Option<&'static str> {
+    match code {
+        0xC000_0005 => Some("ACCESS_VIOLATION (#PF/#GP)"),
+        0xC000_0006 => Some("IN_PAGE_ERROR"),
+        0xC000_001D => Some("ILLEGAL_INSTRUCTION (#UD)"),
+        0xC000_008C => Some("ARRAY_BOUNDS_EXCEEDED (#BR)"),
+        0xC000_008D => Some("FLT_DENORMAL_OPERAND"),
+        0xC000_008E => Some("FLT_DIVIDE_BY_ZERO"),
+        0xC000_008F => Some("FLT_INEXACT_RESULT"),
+        0xC000_0090 => Some("FLT_INVALID_OPERATION"),
+        0xC000_0091 => Some("FLT_OVERFLOW"),
+        0xC000_0092 => Some("FLT_STACK_CHECK"),
+        0xC000_0093 => Some("FLT_UNDERFLOW"),
+        0xC000_0094 => Some("INT_DIVIDE_BY_ZERO (#DE)"),
+        0xC000_0095 => Some("INT_OVERFLOW (#OF)"),
+        0xC000_0096 => Some("PRIV_INSTRUCTION (#GP)"),
+        0xC000_00FD => Some("STACK_OVERFLOW"),
+        0xC000_0409 => Some("STACK_BUFFER_OVERRUN (fast-fail)"),
+        0x8000_0002 => Some("DATATYPE_MISALIGNMENT (#AC)"),
+        0x8000_0004 => Some("SINGLE_STEP (#DB)"),
+        _ => None,
+    }
+}
+
+fn format_win32_exception(
+    exc_code: i32,
+    exc_addr: u64,
+    num_params: u32,
+    params: &[usize],
+) -> String {
+    let code = exc_code as u32;
+    if exc_code == EXCEPTION_ILLEGAL_INSTRUCTION {
+        return format!(
+            "illegal instruction (#UD / 0x{:08x}) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
+            code, exc_addr
+        );
+    }
+    let detail = if code == 0xC000_0005 && num_params >= 2 && params.len() >= 2 {
+        let access = match params[0] {
+            0 => "read",
+            1 => "write",
+            8 => "DEP/execute",
+            other => {
+                return format!(
+                    "exception ACCESS_VIOLATION (#PF/#GP) (0x{:08x}) at 0x{:016x} (op={} addr=0x{:016x})",
+                    code, exc_addr, other, params[1] as u64
+                );
+            }
+        };
+        let fault_addr = params[1] as u64;
+        if fault_addr == u64::MAX {
+            " (unaligned / #GP fault)".to_string()
+        } else {
+            format!(" ({} at 0x{:016x})", access, fault_addr)
+        }
+    } else {
+        String::new()
+    };
+    if let Some(name) = win32_exception_name(code) {
+        format!(
+            "exception {} (0x{:08x}) at 0x{:016x}{}",
+            name, code, exc_addr, detail
+        )
+    } else {
+        format!("exception 0x{:08x} at 0x{:016x}{}", code, exc_addr, detail)
+    }
+}
+
 /// Thread-safe handle to wake the Windows IOCP event loop (e.g. from console keyboard input).
 #[derive(Clone)]
 pub struct IocpNotifier {
@@ -262,8 +338,8 @@ impl XStateBuffer {
         }
         if len == 0 {
             return Err(format!(
-                "InitializeContext2(size query) failed with Win32 error {}",
-                last_win32_err()
+                "InitializeContext2(size query) failed: {}",
+                last_win32_error_msg()
             ));
         }
         let chunks = (len as usize).div_ceil(64).max(1);
@@ -281,8 +357,8 @@ impl XStateBuffer {
         };
         if ok == 0 || ctx_ptr.is_null() {
             return Err(format!(
-                "InitializeContext2 failed with Win32 error {}",
-                last_win32_err()
+                "InitializeContext2 failed: {}",
+                last_win32_error_msg()
             ));
         }
         if want_mask != 0 {
@@ -290,8 +366,8 @@ impl XStateBuffer {
             let ok_mask = unsafe { SetXStateFeaturesMask(ctx_ptr, want_mask) };
             if ok_mask == 0 {
                 return Err(format!(
-                    "SetXStateFeaturesMask failed with Win32 error {}",
-                    last_win32_err()
+                    "SetXStateFeaturesMask failed: {}",
+                    last_win32_error_msg()
                 ));
             }
         }
@@ -310,8 +386,8 @@ fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdSta
     let ok = unsafe { GetThreadContext(thread, xbuf.ctx_ptr) };
     if ok == 0 {
         return Err(format!(
-            "GetThreadContext failed with Win32 error {}",
-            last_win32_err()
+            "GetThreadContext failed: {}",
+            last_win32_error_msg()
         ));
     }
 
@@ -411,8 +487,8 @@ fn write_thread_context_xstate(
         let ok_mask = unsafe { SetXStateFeaturesMask(xbuf.ctx_ptr, xbuf.want_mask) };
         if ok_mask == 0 {
             return Err(format!(
-                "SetXStateFeaturesMask(write) failed with Win32 error {}",
-                last_win32_err()
+                "SetXStateFeaturesMask(write) failed: {}",
+                last_win32_error_msg()
             ));
         }
         if (xbuf.want_mask & XSTATE_MASK_AVX) != 0 {
@@ -469,8 +545,8 @@ fn write_thread_context_xstate(
     let ok = unsafe { SetThreadContext(thread, xbuf.ctx_ptr) };
     if ok == 0 {
         return Err(format!(
-            "SetThreadContext failed with Win32 error {}",
-            last_win32_err()
+            "SetThreadContext failed: {}",
+            last_win32_error_msg()
         ));
     }
     Ok(())
@@ -556,8 +632,8 @@ impl NativeWin64 {
         let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp.is_null() {
             return Err(format!(
-                "CreateIoCompletionPort failed with Win32 error {}",
-                last_win32_err()
+                "CreateIoCompletionPort failed: {}",
+                last_win32_error_msg()
             ));
         }
 
@@ -589,8 +665,8 @@ impl NativeWin64 {
                 CloseHandle(iocp);
             }
             return Err(format!(
-                "CreateNamedPipeW(stdout) failed with Win32 error {}",
-                last_win32_err()
+                "CreateNamedPipeW(stdout) failed: {}",
+                last_win32_error_msg()
             ));
         }
 
@@ -604,8 +680,8 @@ impl NativeWin64 {
                 CloseHandle(iocp);
             }
             return Err(format!(
-                "CreateIoCompletionPort(stdout) failed with Win32 error {}",
-                err
+                "CreateIoCompletionPort(stdout) failed: {}",
+                format_win32_error(err)
             ));
         }
 
@@ -634,8 +710,8 @@ impl NativeWin64 {
                 CloseHandle(iocp);
             }
             return Err(format!(
-                "CreateFileW(stdout pipe client) failed with Win32 error {}",
-                err
+                "CreateFileW(stdout pipe client) failed: {}",
+                format_win32_error(err)
             ));
         }
 
@@ -650,7 +726,10 @@ impl NativeWin64 {
                 CloseHandle(stdout_read);
                 CloseHandle(iocp);
             }
-            return Err(format!("CreatePipe(stdin) failed with Win32 error {}", err));
+            return Err(format!(
+                "CreatePipe(stdin) failed: {}",
+                format_win32_error(err)
+            ));
         }
         // SAFETY: `stdin_write` is an open handle owned by this function; clearing `HANDLE_FLAG_INHERIT` prevents child inheritance.
         unsafe {
@@ -757,10 +836,7 @@ impl NativeWin64 {
             )
         };
         if arena.is_null() {
-            return Err(format!(
-                "VirtualAllocEx failed with Win32 error {}",
-                last_win32_err()
-            ));
+            return Err(format!("VirtualAllocEx failed: {}", last_win32_error_msg()));
         }
         instance.code_base = arena as u64;
 
@@ -781,8 +857,8 @@ impl NativeWin64 {
         };
         if ok_ro == 0 {
             return Err(format!(
-                "VirtualProtectEx(.rodata -> RO) failed with Win32 error {}",
-                last_win32_err()
+                "VirtualProtectEx(.rodata -> RO) failed: {}",
+                last_win32_error_msg()
             ));
         }
 
@@ -867,8 +943,8 @@ impl NativeWin64 {
             };
             if ok_rw == 0 {
                 return Err(format!(
-                    "VirtualProtectEx(.rodata -> RW) failed with Win32 error {}",
-                    last_win32_err()
+                    "VirtualProtectEx(.rodata -> RW) failed: {}",
+                    last_win32_error_msg()
                 ));
             }
             let write_res = self.write_remote(address, data);
@@ -885,8 +961,8 @@ impl NativeWin64 {
             write_res?;
             if ok_ro == 0 {
                 return Err(format!(
-                    "VirtualProtectEx(.rodata -> RO) failed with Win32 error {}",
-                    last_win32_err()
+                    "VirtualProtectEx(.rodata -> RO) failed: {}",
+                    last_win32_error_msg()
                 ));
             }
             Ok(())
@@ -938,7 +1014,10 @@ impl NativeWin64 {
             self.stdout_ov.pending = false;
             Ok(())
         } else {
-            Err(format!("overlapped ReadFile(stdout) failed: {}", err))
+            Err(format!(
+                "overlapped ReadFile(stdout) failed: {}",
+                format_win32_error(err)
+            ))
         }
     }
 
@@ -1065,8 +1144,8 @@ impl NativeWin64 {
             };
             if ok == 0 {
                 return Err(format!(
-                    "WriteFile(stdin) failed with Win32 error {}",
-                    last_win32_err()
+                    "WriteFile(stdin) failed: {}",
+                    last_win32_error_msg()
                 ));
             }
             if written == 0 {
@@ -1436,11 +1515,11 @@ impl NativeWin64 {
         };
         if ok == 0 || read < size {
             return Err(format!(
-                "ReadProcessMemory(0x{:016x}, {}) failed (read={}, err={})",
+                "ReadProcessMemory(0x{:016x}, {}) failed (read={}): {}",
                 address,
                 size,
                 read,
-                last_win32_err()
+                last_win32_error_msg()
             ));
         }
         Ok(buf)
@@ -1544,8 +1623,8 @@ impl NativeWin64 {
             };
             if ok == 0 {
                 return Err(format!(
-                    "VirtualProtectEx(IAT -> RO) failed with Win32 error {}",
-                    last_win32_err()
+                    "VirtualProtectEx(IAT -> RO) failed: {}",
+                    last_win32_error_msg()
                 ));
             }
         }
@@ -1565,8 +1644,8 @@ impl NativeWin64 {
             };
             if ok == 0 {
                 return Err(format!(
-                    "VirtualProtectEx(trampolines -> RX) failed with Win32 error {}",
-                    last_win32_err()
+                    "VirtualProtectEx(trampolines -> RX) failed: {}",
+                    last_win32_error_msg()
                 ));
             }
             // SAFETY: `self.process_handle` is our child process and `trampoline_base..+tramp_bytes.len()` is mapped executable memory.
@@ -1596,8 +1675,8 @@ impl NativeWin64 {
         };
         if ok_rw == 0 {
             return Err(format!(
-                "VirtualProtectEx(.text -> RW) failed with Win32 error {}",
-                last_win32_err()
+                "VirtualProtectEx(.text -> RW) failed: {}",
+                last_win32_error_msg()
             ));
         }
 
@@ -1617,8 +1696,8 @@ impl NativeWin64 {
         write_res?;
         if ok_rx == 0 {
             return Err(format!(
-                "VirtualProtectEx(.text -> RX) failed with Win32 error {}",
-                last_win32_err()
+                "VirtualProtectEx(.text -> RX) failed: {}",
+                last_win32_error_msg()
             ));
         }
 
@@ -1643,11 +1722,11 @@ impl NativeWin64 {
         };
         if ok == 0 || written != data.len() {
             return Err(format!(
-                "WriteProcessMemory(0x{:016x}, {}) failed (written={}, err={})",
+                "WriteProcessMemory(0x{:016x}, {}) failed (written={}): {}",
                 address,
                 data.len(),
                 written,
-                last_win32_err()
+                last_win32_error_msg()
             ));
         }
         Ok(())
@@ -1702,8 +1781,8 @@ fn debugger_thread_main(
     }
     if ok == 0 {
         let _ = init_tx.send(Err(format!(
-            "CreateProcessW failed with Win32 error {}",
-            last_win32_err()
+            "CreateProcessW failed: {}",
+            last_win32_error_msg()
         )));
         return;
     }
@@ -1725,8 +1804,8 @@ fn debugger_thread_main(
         let got = unsafe { WaitForDebugEvent(&mut ev, INFINITE) };
         if got == 0 {
             break Err(format!(
-                "WaitForDebugEvent(init) failed with Win32 error {}",
-                last_win32_err()
+                "WaitForDebugEvent(init) failed: {}",
+                last_win32_error_msg()
             ));
         }
         match ev.dwDebugEventCode {
@@ -1860,8 +1939,8 @@ fn debugger_thread_main(
                 if cont == 0 {
                     let comp = ExecCompletion {
                         result: Err(format!(
-                            "ContinueDebugEvent failed with Win32 error {}",
-                            last_win32_err()
+                            "ContinueDebugEvent failed: {}",
+                            last_win32_error_msg()
                         )),
                         ctx,
                         simd,
@@ -1879,8 +1958,8 @@ fn debugger_thread_main(
                     if got == 0 {
                         break ExecCompletion {
                             result: Err(format!(
-                                "WaitForDebugEvent failed with Win32 error {}",
-                                last_win32_err()
+                                "WaitForDebugEvent failed: {}",
+                                last_win32_error_msg()
                             )),
                             ctx,
                             simd,
@@ -1930,17 +2009,12 @@ fn debugger_thread_main(
                                         exited: None,
                                     };
                                 }
-                                let msg = if exc_code == EXCEPTION_ILLEGAL_INSTRUCTION {
-                                    format!(
-                                        "illegal instruction (#UD / 0x{:08x}) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
-                                        exc_code as u32, exc_addr
-                                    )
-                                } else {
-                                    format!(
-                                        "exception 0x{:08x} at 0x{:016x}",
-                                        exc_code as u32, exc_addr
-                                    )
-                                };
+                                let msg = format_win32_exception(
+                                    exc_code,
+                                    exc_addr,
+                                    exc.NumberParameters,
+                                    &exc.ExceptionInformation,
+                                );
                                 break ExecCompletion {
                                     result: Err(msg),
                                     ctx: fresh,
@@ -1967,11 +2041,19 @@ fn debugger_thread_main(
                             unsafe {
                                 ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                             }
-                            break ExecCompletion {
-                                result: Err(format!(
+                            let exit_msg = if exit_code >= 0x8000_0000 {
+                                format!(
+                                    "child process exited with code {} (0x{:08x}) (type ':reset' to restart)",
+                                    exit_code, exit_code
+                                )
+                            } else {
+                                format!(
                                     "child process exited with code {} (type ':reset' to restart)",
                                     exit_code
-                                )),
+                                )
+                            };
+                            break ExecCompletion {
+                                result: Err(exit_msg),
                                 ctx,
                                 simd,
                                 exited: Some(exit_code),
@@ -2326,5 +2408,37 @@ mod tests {
             );
         }
         assert!(child.teb_address().is_some());
+    }
+
+    #[test]
+    fn test_format_win32_error_and_exception_names() {
+        let err5 = format_win32_error(5);
+        assert!(err5.contains("os error 5"), "unexpected err5: {}", err5);
+
+        let av_read = format_win32_exception(0xC000_0005u32 as i32, 0x1000, 2, &[0, 0xdead]);
+        assert!(
+            av_read.contains("ACCESS_VIOLATION")
+                && av_read.contains("0xc0000005")
+                && av_read.contains("read at 0x000000000000dead"),
+            "unexpected av_read: {}",
+            av_read
+        );
+
+        let av_dep = format_win32_exception(0xC000_0005u32 as i32, 0x2000, 2, &[8, 0x2000]);
+        assert!(
+            av_dep.contains("DEP/execute at 0x0000000000002000"),
+            "unexpected av_dep: {}",
+            av_dep
+        );
+
+        let div0 = format_win32_exception(0xC000_0094u32 as i32, 0x3000, 0, &[]);
+        assert!(
+            div0.contains("INT_DIVIDE_BY_ZERO (#DE)") && div0.contains("0xc0000094"),
+            "unexpected div0: {}",
+            div0
+        );
+
+        let ud = format_win32_exception(EXCEPTION_ILLEGAL_INSTRUCTION, 0x4000, 0, &[]);
+        assert!(ud.contains("illegal instruction (#UD"));
     }
 }

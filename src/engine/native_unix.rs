@@ -1431,8 +1431,8 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
             libc::close(in_write_fd);
         }
         return Err(format!(
-            "posix_spawn_file_actions_init failed: errno {}",
-            rc_init
+            "posix_spawn_file_actions_init failed: {}",
+            IoError::from_raw_os_error(rc_init)
         ));
     }
 
@@ -1496,7 +1496,10 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
             libc::close(out_read_fd);
             libc::close(in_write_fd);
         }
-        return Err(format!("posix_spawn failed: errno {}", rc_spawn));
+        return Err(format!(
+            "posix_spawn failed: {}",
+            IoError::from_raw_os_error(rc_spawn)
+        ));
     }
 
     // SAFETY: `out_read_fd` is an open pipe fd owned by this function; setting `O_NONBLOCK` is safe for epoll draining.
@@ -1745,11 +1748,15 @@ fn tracer_thread_main(
                                 Ok(())
                             } else if sig == libc::SIGILL {
                                 Err(format!(
-                                    "illegal instruction (SIGILL) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
+                                    "illegal instruction (SIGILL / #UD) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
                                     fresh_regs.rip
                                 ))
                             } else {
-                                Err(format!("signal {} at 0x{:016x}", sig, fresh_regs.rip))
+                                Err(format!(
+                                    "signal {} at 0x{:016x}",
+                                    format_unix_signal(sig),
+                                    fresh_regs.rip
+                                ))
                             };
                             last_regs = fresh_regs;
                             last_fpregs = fresh_fpregs;
@@ -1793,7 +1800,7 @@ fn tracer_thread_main(
                     ExecCompletion {
                         result: Err(format!(
                             "child process terminated by signal {} (type ':reset' to restart)",
-                            sig
+                            format_unix_signal(sig)
                         )),
                         regs: last_regs,
                         fpregs: last_fpregs,
@@ -1827,5 +1834,25 @@ fn tracer_thread_main(
             let mut st = 0;
             libc::waitpid(child_pid, &mut st, 0);
         }
+    }
+}
+
+fn format_unix_signal(sig: c_int) -> String {
+    let name = match sig {
+        libc::SIGSEGV => Some("SIGSEGV (segmentation fault / #PF/#GP)"),
+        libc::SIGFPE => Some("SIGFPE (arithmetic exception / #DE)"),
+        libc::SIGBUS => Some("SIGBUS (bus error / alignment)"),
+        libc::SIGILL => Some("SIGILL (illegal instruction / #UD)"),
+        libc::SIGTRAP => Some("SIGTRAP (breakpoint / #DB)"),
+        libc::SIGABRT => Some("SIGABRT (aborted)"),
+        libc::SIGSYS => Some("SIGSYS (bad system call)"),
+        libc::SIGPIPE => Some("SIGPIPE (broken pipe)"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGTERM => Some("SIGTERM"),
+        _ => None,
+    };
+    match name {
+        Some(label) => format!("{} ({})", label, sig),
+        None => sig.to_string(),
     }
 }
