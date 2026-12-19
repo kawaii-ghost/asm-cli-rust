@@ -1,11 +1,23 @@
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 use std::collections::VecDeque;
 use std::io;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 use std::sync::{Arc, Mutex};
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 use std::thread;
-#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[cfg(not(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,6 +31,8 @@ use crate::engine::machine::{
     ExecPoll, Machine, RegisterSnapshot, RunningExecution, StackSnapshot, StartBlockResult,
     StartExecResult, WatchValue, XmmSnapshot, YmmSnapshot, ZmmSnapshot, format_vec_hex,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::engine::native_unix::{EpollEvent, EpollNotifier};
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::engine::native_win::{IocpEvent, IocpNotifier};
 use crate::engine::statics::{
@@ -81,6 +95,8 @@ struct TuiApp {
     session_lines: Vec<String>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     iocp_notifier: Option<Arc<Mutex<IocpNotifier>>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    epoll_notifier: Option<Arc<Mutex<EpollNotifier>>>,
     history: Vec<String>,
     history_idx: Option<usize>,
     saved_draft: String,
@@ -136,6 +152,8 @@ impl TuiApp {
             session_lines: Vec::new(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             iocp_notifier: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            epoll_notifier: None,
             history: Vec::new(),
             history_idx: None,
             saved_draft: String::new(),
@@ -671,6 +689,13 @@ impl TuiApp {
                         #[cfg(all(windows, target_arch = "x86_64"))]
                         if let (Some(shared), Some(new_notifier)) =
                             (&self.iocp_notifier, machine.iocp_notifier())
+                            && let Ok(mut guard) = shared.lock()
+                        {
+                            *guard = new_notifier;
+                        }
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        if let (Some(shared), Some(new_notifier)) =
+                            (&self.epoll_notifier, machine.epoll_notifier())
                             && let Ok(mut guard) = shared.lock()
                         {
                             *guard = new_notifier;
@@ -1863,11 +1888,69 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
         });
     }
 
-    // Unicorn (synchronous) or Linux Native event loop.
+    // Linux Native Reactor mode: zero-polling epoll_wait(-1) + eventfd + dedicated ptrace tracer thread.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(notifier) = machine.epoll_notifier() {
+        let shared_notifier = Arc::new(Mutex::new(notifier));
+        app.epoll_notifier = Some(Arc::clone(&shared_notifier));
+        let tx_notifier = Arc::clone(&shared_notifier);
+        let input_queue: Arc<Mutex<VecDeque<KeyEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let tx_queue = Arc::clone(&input_queue);
+        let _input_thread = thread::Builder::new()
+            .name("tui-console-input".to_string())
+            .spawn(move || {
+                while let Ok(ev) = event::read() {
+                    if let Event::Key(key) = ev {
+                        if let Ok(mut q) = tx_queue.lock() {
+                            q.push_back(key);
+                        }
+                        if let Ok(n) = tx_notifier.lock() {
+                            n.notify();
+                        }
+                    }
+                }
+            });
+
+        return ratatui::run(|terminal| {
+            loop {
+                terminal.draw(|frame| app.draw(frame, machine))?;
+                if app.should_quit {
+                    break Ok(());
+                }
+                match machine.wait_epoll_event(-1) {
+                    Some(EpollEvent::Stdout(bytes)) => {
+                        app.log_stdout_bytes(&bytes);
+                    }
+                    Some(EpollEvent::ExecDone(res)) => {
+                        app.on_async_exec_finished(res, machine);
+                    }
+                    Some(EpollEvent::UserWakeup) => loop {
+                        let next_key = input_queue.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some(key) = next_key else {
+                            break;
+                        };
+                        app.handle_key(key, machine);
+                        if app.should_quit {
+                            break;
+                        }
+                    },
+                    None => {}
+                }
+                if app.should_quit {
+                    break Ok(());
+                }
+            }
+        });
+    }
+
+    // Synchronous Unicorn event loop (or fallback polling for unsupported native targets).
     ratatui::run(|terminal| {
         loop {
             terminal.draw(|frame| app.draw(frame, machine))?;
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            #[cfg(not(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            )))]
             if app.active_run.is_some() {
                 app.poll_active_run(machine, 20);
                 if event::poll(Duration::from_millis(20))?
@@ -1878,7 +1961,10 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
             } else if let Event::Key(key) = event::read()? {
                 app.handle_key(key, machine);
             }
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
             if let Event::Key(key) = event::read()? {
                 app.handle_key(key, machine);
             }
