@@ -2025,6 +2025,7 @@ impl<'a> Machine<'a> {
         let mut decoded_len = 0usize;
         let mut formatted_list = Vec::new();
         let mut decoded_mnemonics = Vec::new();
+        let mut decoded_vals = Vec::new();
 
         while decoder.can_decode() {
             let instr = decoder.decode();
@@ -2041,6 +2042,9 @@ impl<'a> Machine<'a> {
             if self.backend() == Backend::Native {
                 check_native_simd_support(&instr, HostSimdSupport::detect())?;
             }
+            if self.keystone_syntax.is_some() {
+                collect_decoded_operand_values(&instr, &mut decoded_vals);
+            }
             decoded_len += instr.len();
             let mut text = String::new();
             formatter.format(&instr, &mut text);
@@ -2055,6 +2059,10 @@ impl<'a> Machine<'a> {
                 encoded.bytes.len(),
                 hex
             ));
+        }
+
+        if let Some(ref syntax) = self.keystone_syntax {
+            check_non_intel_radix_trap(src, &decoded_vals, syntax)?;
         }
 
         let mut warning = None;
@@ -2720,6 +2728,137 @@ fn check_native_simd_support(
             "instruction requires AVX/YMM (x86-64-v3), which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+fn mask_to_bits(val: u64, bits: u32) -> u64 {
+    if bits >= 64 {
+        val
+    } else {
+        val & ((1u64 << bits) - 1)
+    }
+}
+
+fn extract_plain_decimal_literals(src: &str, syntax: &str) -> Vec<(bool, String)> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if (syntax == "att" || syntax == "gas") && b == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let prev_invalid = start > 0 && {
+                let p = bytes[start - 1];
+                p.is_ascii_alphanumeric() || matches!(p, b'_' | b'.' | b'%')
+            };
+            let next_is_dot = i < bytes.len() && bytes[i] == b'.';
+            if prev_invalid || next_is_dot {
+                continue;
+            }
+            let token = &src[start..i];
+            let lower = token.to_ascii_lowercase();
+            if lower.starts_with("0x")
+                || lower.starts_with("0b")
+                || lower.starts_with("0o")
+                || !token.bytes().all(|c| c.is_ascii_digit())
+                || token.len() < 2
+            {
+                continue;
+            }
+            let neg = start > 0 && bytes[start - 1] == b'-';
+            out.push((neg, token.to_string()));
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collect_decoded_operand_values(instr: &iced_x86::Instruction, out: &mut Vec<(u64, u32)>) {
+    for i in 0..instr.op_count() {
+        match instr.op_kind(i) {
+            OpKind::Immediate8 | OpKind::Immediate8_2nd => out.push((instr.immediate(i), 8)),
+            OpKind::Immediate16 | OpKind::Immediate8to16 => out.push((instr.immediate(i), 16)),
+            OpKind::Immediate32 | OpKind::Immediate8to32 => out.push((instr.immediate(i), 32)),
+            OpKind::Immediate64 | OpKind::Immediate8to64 | OpKind::Immediate32to64 => {
+                out.push((instr.immediate(i), 64))
+            }
+            OpKind::Memory if instr.memory_displ_size() > 0 => {
+                let bits = (instr.memory_displ_size() * 8).min(64);
+                out.push((instr.memory_displacement64(), bits));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_non_intel_radix_trap(
+    src: &str,
+    decoded_vals: &[(u64, u32)],
+    syntax: &str,
+) -> Result<(), String> {
+    for (neg, digits) in extract_plain_decimal_literals(src, syntax) {
+        let Ok(dec) = digits.parse::<u64>() else {
+            continue;
+        };
+        let Ok(hex) = u64::from_str_radix(&digits, 16) else {
+            continue;
+        };
+        if dec == hex {
+            continue;
+        }
+        let dec_u64 = if neg { dec.wrapping_neg() } else { dec };
+        let hex_u64 = if neg { hex.wrapping_neg() } else { hex };
+        let has_dec = decoded_vals
+            .iter()
+            .any(|&(v, b)| mask_to_bits(v, b) == mask_to_bits(dec_u64, b));
+        let has_hex = decoded_vals
+            .iter()
+            .any(|&(v, b)| mask_to_bits(v, b) == mask_to_bits(hex_u64, b));
+        if has_hex && !has_dec {
+            if neg {
+                return Err(format!(
+                    "Keystone membaca -{digits} sebagai -0x{digits} di sintaks {syntax}, pakai -0x{dec:02X}"
+                ));
+            }
+            return Err(format!(
+                "Keystone membaca {digits} sebagai 0x{digits} di sintaks {syntax}, pakai 0x{dec:02X}"
+            ));
+        }
     }
     Ok(())
 }
@@ -3536,7 +3675,16 @@ mod tests {
         assert_eq!(m.syntax_name(), "intel");
         m.set_syntax_by_name("att").expect("switch to att");
         assert_eq!(m.syntax_name(), "att");
-        // Keystone switches non-Intel syntax options to radix 16 internally; use explicit 0x prefix.
+
+        let plain_err = m
+            .asm_verified("movq $10, %rax", m.code_address())
+            .unwrap_err();
+        assert!(
+            plain_err.contains("Keystone membaca 10 sebagai 0x10") && plain_err.contains("0x0A"),
+            "unexpected error: {}",
+            plain_err
+        );
+
         let att_enc = m
             .asm_verified("movq $0x2a, %rax", m.code_address())
             .unwrap();
@@ -3550,6 +3698,64 @@ mod tests {
         assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
 
         assert!(m.set_syntax_by_name("invalid_syntax").is_err());
+    }
+
+    #[test]
+    fn test_non_intel_radix_guard() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+        let addr = m.code_address();
+
+        for (syntax, insn) in [
+            ("att", "movq $10, %rax"),
+            ("gas", "movq $10, %rax"),
+            ("nasm", "mov rax, 10"),
+        ] {
+            m.set_syntax_by_name(syntax).unwrap();
+            let err = m.asm_verified(insn, addr).unwrap_err();
+            assert!(
+                err.contains("Keystone membaca 10 sebagai 0x10") && err.contains("0x0A"),
+                "syntax {} error mismatch: {}",
+                syntax,
+                err
+            );
+        }
+
+        // Keystone's ks_option does not implement KS_OPT_SYNTAX_MASM (returns KS_ERR_OPT_INVALID).
+        assert!(m.set_syntax_by_name("masm").is_err());
+
+        for (syntax, insn) in [("att", "movl $-11, %eax"), ("nasm", "mov eax, -11")] {
+            m.set_syntax_by_name(syntax).unwrap();
+            let err = m.asm_verified(insn, addr).unwrap_err();
+            assert!(
+                err.contains("Keystone membaca -11 sebagai -0x11") && err.contains("-0x0B"),
+                "negative syntax {} error mismatch: {}",
+                syntax,
+                err
+            );
+        }
+
+        m.set_syntax_by_name("nasm").unwrap();
+        let displ_err = m.asm_verified("lea rax, [rsp+16]", addr).unwrap_err();
+        assert!(
+            displ_err.contains("Keystone membaca 16 sebagai 0x16") && displ_err.contains("0x10"),
+            "unexpected displacement error: {}",
+            displ_err
+        );
+
+        let hex_enc = m.asm_verified("mov rax, 0x0a", addr).unwrap();
+        m.execute_instruction(hex_enc.bytes).unwrap();
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
+
+        m.asm_verified("shl eax, 1", addr).unwrap();
+        m.asm_verified("mov r10, 0x0a", addr).unwrap();
+        m.asm_verified("mov rax, 9", addr).unwrap();
+
+        m.set_syntax_by_name("intel").unwrap();
+        let intel_enc = m.asm_verified("mov rax, 10", addr).unwrap();
+        m.execute_instruction(intel_enc.bytes).unwrap();
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
     }
 
     #[test]
