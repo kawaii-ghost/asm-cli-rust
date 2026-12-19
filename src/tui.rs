@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::engine::machine::{
     ExecPoll, Machine, RegisterSnapshot, RunningExecution, StackSnapshot, StartBlockResult,
-    StartExecResult, XmmSnapshot,
+    StartExecResult, XmmSnapshot, YmmSnapshot, ZmmSnapshot, format_vec_hex,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::engine::native_win::{IocpEvent, IocpNotifier};
@@ -51,11 +51,21 @@ struct ConsoleLine {
     text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimdView {
+    None,
+    Xmm,
+    Ymm,
+    Zmm,
+}
+
 struct TuiApp {
     syntax_label: String,
     regs: RegisterSnapshot,
     xmm: XmmSnapshot,
-    show_xmm: bool,
+    ymm: YmmSnapshot,
+    zmm: ZmmSnapshot,
+    simd_view: SimdView,
     stack: StackSnapshot,
     logs: Vec<LogLine>,
     log_scroll_from_bottom: usize,
@@ -79,6 +89,8 @@ impl TuiApp {
     fn new(machine: &mut Machine<'_>, syntax_label: String) -> Self {
         let regs = machine.capture_registers();
         let xmm = machine.capture_xmm();
+        let ymm = machine.capture_ymm();
+        let zmm = machine.capture_zmm();
         let stack = machine.capture_stack(8);
         let mut logs = vec![LogLine {
             kind: LogKind::Info,
@@ -103,7 +115,9 @@ impl TuiApp {
             syntax_label,
             regs,
             xmm,
-            show_xmm: false,
+            ymm,
+            zmm,
+            simd_view: SimdView::None,
             stack,
             logs,
             log_scroll_from_bottom: 0,
@@ -122,6 +136,18 @@ impl TuiApp {
             saved_draft: String::new(),
             should_quit: false,
         }
+    }
+
+    fn refresh_snapshots(&mut self, machine: &mut Machine<'_>) {
+        self.regs = machine.capture_registers();
+        self.xmm = machine.capture_xmm();
+        if machine.supports_ymm() {
+            self.ymm = machine.capture_ymm();
+        }
+        if machine.supports_zmm() {
+            self.zmm = machine.capture_zmm();
+        }
+        self.stack = machine.capture_stack(8);
     }
 
     fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
@@ -159,9 +185,7 @@ impl TuiApp {
                     machine.interrupt_execution(&handle);
                     self.drain_and_log_stdout(machine);
                     self.push_log(LogKind::Error, "[execution interrupted (Ctrl-C)]");
-                    self.regs = machine.capture_registers();
-                    self.xmm = machine.capture_xmm();
-                    self.stack = machine.capture_stack(8);
+                    self.refresh_snapshots(machine);
                     self.queued_replay = None;
                     self.input.clear();
                     self.cursor = 0;
@@ -179,9 +203,7 @@ impl TuiApp {
                     machine.interrupt_execution(&handle);
                     self.drain_and_log_stdout(machine);
                     self.push_log(LogKind::Error, "[execution interrupted (Esc)]");
-                    self.regs = machine.capture_registers();
-                    self.xmm = machine.capture_xmm();
-                    self.stack = machine.capture_stack(8);
+                    self.refresh_snapshots(machine);
                     self.queued_replay = None;
                     self.input.clear();
                     self.cursor = 0;
@@ -354,6 +376,8 @@ impl TuiApp {
             ":dis",
             ":reg",
             ":xmm",
+            ":ymm",
+            ":zmm",
             ":undo",
             ":reset",
             ":save",
@@ -523,9 +547,7 @@ impl TuiApp {
             ":undo" => {
                 match machine.undo() {
                     Ok(left) => {
-                        self.regs = machine.capture_registers();
-                        self.xmm = machine.capture_xmm();
-                        self.stack = machine.capture_stack(8);
+                        self.refresh_snapshots(machine);
                         self.push_log(
                             LogKind::Info,
                             format!("[undo] restored snapshot ({} left)", left),
@@ -540,16 +562,70 @@ impl TuiApp {
                 return;
             }
             ":xmm" => {
-                self.show_xmm = !self.show_xmm;
+                self.simd_view = if self.simd_view == SimdView::Xmm {
+                    SimdView::None
+                } else {
+                    SimdView::Xmm
+                };
                 self.xmm = machine.capture_xmm();
                 self.push_log(
                     LogKind::Info,
-                    if self.show_xmm {
+                    if self.simd_view == SimdView::Xmm {
                         "[xmm] SSE/XMM panel shown"
                     } else {
                         "[xmm] SSE/XMM panel hidden"
                     },
                 );
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            ":ymm" => {
+                if let Some(err) = machine.unsupported_simd_command_message(":ymm") {
+                    self.push_log(LogKind::Error, err);
+                } else {
+                    self.simd_view = if self.simd_view == SimdView::Ymm {
+                        SimdView::None
+                    } else {
+                        SimdView::Ymm
+                    };
+                    self.ymm = machine.capture_ymm();
+                    self.push_log(
+                        LogKind::Info,
+                        if self.simd_view == SimdView::Ymm {
+                            "[ymm] AVX/YMM panel shown"
+                        } else {
+                            "[ymm] AVX/YMM panel hidden"
+                        },
+                    );
+                }
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            ":zmm" => {
+                if let Some(err) = machine.unsupported_simd_command_message(":zmm") {
+                    self.push_log(LogKind::Error, err);
+                } else {
+                    self.simd_view = if self.simd_view == SimdView::Zmm {
+                        SimdView::None
+                    } else {
+                        SimdView::Zmm
+                    };
+                    self.zmm = machine.capture_zmm();
+                    self.push_log(
+                        LogKind::Info,
+                        if self.simd_view == SimdView::Zmm {
+                            "[zmm] AVX-512/ZMM panel shown"
+                        } else {
+                            "[zmm] AVX-512/ZMM panel hidden"
+                        },
+                    );
+                }
                 if let Some(indent) = section_next_indent {
                     self.input = " ".repeat(indent);
                     self.cursor = self.input.len();
@@ -572,9 +648,7 @@ impl TuiApp {
                         self.queued_replay = None;
                         self.session_lines.clear();
                         self.console_lines.clear();
-                        self.regs = machine.capture_registers();
-                        self.xmm = machine.capture_xmm();
-                        self.stack = machine.capture_stack(8);
+                        self.refresh_snapshots(machine);
                         self.push_log(LogKind::Info, "[reset] session restarted");
                     }
                     Err(e) => self.push_log(LogKind::Error, format!("reset error: {:?}", e)),
@@ -705,9 +779,7 @@ impl TuiApp {
                     machine.push_undo_snapshot();
                     match machine.write_reg_from_str(&name, &val_str) {
                         Ok(summary) => {
-                            self.regs = machine.capture_registers();
-                            self.xmm = machine.capture_xmm();
-                            self.stack = machine.capture_stack(8);
+                            self.refresh_snapshots(machine);
                             self.push_log(LogKind::Info, format!("[reg] {}", summary));
                         }
                         Err(err) => {
@@ -939,9 +1011,7 @@ impl TuiApp {
                             self.push_log(LogKind::Error, format!("execution error: {}", err));
                         }
                         self.drain_and_log_stdout(machine);
-                        self.regs = machine.capture_registers();
-                        self.xmm = machine.capture_xmm();
-                        self.stack = machine.capture_stack(8);
+                        self.refresh_snapshots(machine);
                     }
                     StartExecResult::Running(handle) => {
                         self.drain_and_log_stdout(machine);
@@ -980,9 +1050,7 @@ impl TuiApp {
             self.push_log(LogKind::Error, format!("execution error: {}", err));
         }
         self.drain_and_log_stdout(machine);
-        self.regs = machine.capture_registers();
-        self.xmm = machine.capture_xmm();
-        self.stack = machine.capture_stack(8);
+        self.refresh_snapshots(machine);
         if let Some(replay) = self.queued_replay.take() {
             self.submit_line(replay, machine);
         }
@@ -1056,9 +1124,7 @@ impl TuiApp {
                     self.push_log(LogKind::Error, format!("execution error: {}", err));
                 }
                 self.drain_and_log_stdout(machine);
-                self.regs = machine.capture_registers();
-                self.xmm = machine.capture_xmm();
-                self.stack = machine.capture_stack(8);
+                self.refresh_snapshots(machine);
             }
             Ok(StartBlockResult::Running {
                 label,
@@ -1087,22 +1153,33 @@ impl TuiApp {
         let area = frame.area();
         let reg_height = (self.regs.rows.len() as u16 + 3).clamp(6, 12);
         let xmm_cols = if area.width >= 170 { 4 } else { 2 };
-        let xmm_rows = self.xmm.regs.len().div_ceil(xmm_cols) as u16;
-        let xmm_height = if self.show_xmm {
-            (xmm_rows + 3).min(area.height.saturating_sub(reg_height + 12))
-        } else {
-            0
+        let ymm_cols = if area.width >= 160 { 2 } else { 1 };
+        let max_simd_height = area.height.saturating_sub(reg_height + 12);
+        let simd_height = match self.simd_view {
+            SimdView::None => 0,
+            SimdView::Xmm => {
+                let rows = self.xmm.regs.len().div_ceil(xmm_cols) as u16;
+                (rows + 3).min(max_simd_height)
+            }
+            SimdView::Ymm => {
+                let rows = self.ymm.regs.len().div_ceil(ymm_cols) as u16;
+                (rows + 3).min(max_simd_height)
+            }
+            SimdView::Zmm => {
+                let rows = self.zmm.regs.len() as u16;
+                (rows + 4).min(max_simd_height)
+            }
         };
 
-        let (header_area, reg_area, xmm_area, middle_area, input_area) = if xmm_height > 0 {
+        let (header_area, reg_area, simd_area, middle_area, input_area) = if simd_height > 0 {
             let outer = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3),          // Header
-                    Constraint::Length(reg_height), // CPU Registers (in-place)
-                    Constraint::Length(xmm_height), // SSE / XMM Context
-                    Constraint::Min(7),             // Stack + Log/Output
-                    Constraint::Length(3),          // Input box
+                    Constraint::Length(3),           // Header
+                    Constraint::Length(reg_height),  // CPU Registers (in-place)
+                    Constraint::Length(simd_height), // SIMD Context (:xmm / :ymm / :zmm)
+                    Constraint::Min(7),              // Stack + Log/Output
+                    Constraint::Length(3),           // Input box
                 ])
                 .split(area);
             (outer[0], outer[1], Some(outer[2]), outer[3], outer[4])
@@ -1185,69 +1262,142 @@ impl TuiApp {
             ));
         frame.render_widget(regs_widget, reg_area);
 
-        // 2b. Optional SSE / XMM Context panel (:xmm toggle)
-        if let Some(x_area) = xmm_area {
-            let mut xmm_lines: Vec<Line<'_>> = Vec::with_capacity(xmm_rows as usize + 1);
-            for chunk in self.xmm.regs.chunks(xmm_cols) {
-                let mut spans: Vec<Span<'_>> = Vec::new();
-                for entry in chunk {
-                    spans.push(Span::styled(
-                        format!("{:<5}", entry.name),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                    spans.push(Span::raw(": "));
-                    let val_style = if entry.changed {
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    spans.push(Span::styled(format!("0x{:032x}", entry.value), val_style));
-                    spans.push(Span::raw("  "));
-                }
-                xmm_lines.push(Line::from(spans));
-            }
-            let mxcsr_style = if self.xmm.mxcsr_changed {
-                Style::default()
-                    .fg(Color::LightCyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            let mut mx_spans = vec![
-                Span::styled("mxcsr: ", Style::default().fg(Color::Yellow)),
-                Span::styled(format!("0x{:08x}  ", self.xmm.mxcsr), mxcsr_style),
-            ];
-            for (name, bit) in [
-                ("ie", 0),
-                ("de", 1),
-                ("ze", 2),
-                ("oe", 3),
-                ("ue", 4),
-                ("pe", 5),
-            ] {
-                let set = ((self.xmm.mxcsr >> bit) & 1) == 1;
-                let style = if set {
+        // 2b. Optional SIMD Context panel (:xmm / :ymm / :zmm toggle)
+        if let Some(s_area) = simd_area {
+            let build_mxcsr_line = |mxcsr: u32, mxcsr_changed: bool| -> Line<'static> {
+                let mxcsr_style = if mxcsr_changed {
                     Style::default()
                         .fg(Color::LightCyan)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(Color::White)
                 };
-                mx_spans.push(Span::styled(
-                    format!("{}({}) ", name, usize::from(set)),
-                    style,
-                ));
-            }
-            xmm_lines.push(Line::from(mx_spans));
-            let xmm_widget = Paragraph::new(xmm_lines).block(
-                Block::default().borders(Borders::ALL).title(Span::styled(
-                    " SSE / XMM Context (:xmm) ",
-                    Style::default().fg(Color::Yellow),
-                )),
+                let mut mx_spans = vec![
+                    Span::styled("mxcsr: ", Style::default().fg(Color::Yellow)),
+                    Span::styled(format!("0x{:08x}  ", mxcsr), mxcsr_style),
+                ];
+                for (name, bit) in [
+                    ("ie", 0),
+                    ("de", 1),
+                    ("ze", 2),
+                    ("oe", 3),
+                    ("ue", 4),
+                    ("pe", 5),
+                ] {
+                    let set = ((mxcsr >> bit) & 1) == 1;
+                    let style = if set {
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    };
+                    mx_spans.push(Span::styled(
+                        format!("{}({}) ", name, usize::from(set)),
+                        style,
+                    ));
+                }
+                Line::from(mx_spans)
+            };
+
+            let (title, simd_lines): (&str, Vec<Line<'_>>) = match self.simd_view {
+                SimdView::Xmm => {
+                    let mut lines = Vec::new();
+                    for chunk in self.xmm.regs.chunks(xmm_cols) {
+                        let mut spans: Vec<Span<'_>> = Vec::new();
+                        for entry in chunk {
+                            spans.push(Span::styled(
+                                format!("{:<5}", entry.name),
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                            spans.push(Span::raw(": "));
+                            let val_style = if entry.changed {
+                                Style::default()
+                                    .fg(Color::LightCyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::White)
+                            };
+                            spans.push(Span::styled(format!("0x{:032x}", entry.value), val_style));
+                            spans.push(Span::raw("  "));
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                    lines.push(build_mxcsr_line(self.xmm.mxcsr, self.xmm.mxcsr_changed));
+                    (" SSE / XMM Context (:xmm) ", lines)
+                }
+                SimdView::Ymm => {
+                    let mut lines = Vec::new();
+                    for chunk in self.ymm.regs.chunks(ymm_cols) {
+                        let mut spans: Vec<Span<'_>> = Vec::new();
+                        for entry in chunk {
+                            spans.push(Span::styled(
+                                format!("{:<5}", entry.name),
+                                Style::default().fg(Color::DarkGray),
+                            ));
+                            spans.push(Span::raw(": "));
+                            let val_style = if entry.changed {
+                                Style::default()
+                                    .fg(Color::LightCyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::White)
+                            };
+                            spans.push(Span::styled(format_vec_hex(&entry.value), val_style));
+                            spans.push(Span::raw("  "));
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                    lines.push(build_mxcsr_line(self.ymm.mxcsr, self.ymm.mxcsr_changed));
+                    (" AVX / YMM Context (:ymm) ", lines)
+                }
+                SimdView::Zmm => {
+                    let mut lines = Vec::new();
+                    for entry in &self.zmm.regs {
+                        let val_style = if entry.changed {
+                            Style::default()
+                                .fg(Color::LightCyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("{:<5}", entry.name),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                            Span::raw(": "),
+                            Span::styled(format_vec_hex(&entry.value), val_style),
+                        ]));
+                    }
+                    let mut k_spans: Vec<Span<'_>> = Vec::new();
+                    for k in &self.zmm.k_regs {
+                        let k_style = if k.changed {
+                            Style::default()
+                                .fg(Color::LightCyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        k_spans.push(Span::styled(
+                            format!("{}:", k.name),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                        k_spans.push(Span::styled(format!("0x{:x} ", k.value), k_style));
+                    }
+                    lines.push(Line::from(k_spans));
+                    lines.push(build_mxcsr_line(self.zmm.mxcsr, self.zmm.mxcsr_changed));
+                    (" AVX-512 / ZMM Context (:zmm) ", lines)
+                }
+                SimdView::None => ("", Vec::new()),
+            };
+
+            let simd_widget = Paragraph::new(simd_lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Span::styled(title, Style::default().fg(Color::Yellow))),
             );
-            frame.render_widget(xmm_widget, x_area);
+            frame.render_widget(simd_widget, s_area);
         }
 
         // 3. Middle split: Stack | Log/Output

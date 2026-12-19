@@ -33,7 +33,7 @@ asm-cli-rust --arch x32         # 32-bit x86 mode (Unicorn)
 asm-cli-rust --syntax att       # AT&T syntax
 ```
 
-`Up` / `Down`: command history | `Tab`: completion (registers, `xmm0..xmm15`, `mxcsr`, mnemonics, symbols, APIs, commands) | `PgUp` / `PgDn`: scroll log | `:xmm` (toggle SSE/XMM panel) | `:mem <addr|reg|sym> [n]` | `:dis [addr|reg|sym] [n]` | `:reg <name>=<val>` (supports GPR, `xmm0..xmm15`, `mxcsr`) | `:undo` | `:reset` | `:save <file>` | `:load <file>` | `:stdin <text>` | `:exports` | `:statics` | `:clear` | `Ctrl-C` / `:q`: quit
+`Up` / `Down`: command history | `Tab`: completion (registers, `xmm0..xmm15`, `ymm0..ymm15`, `zmm0..zmm31`, `k0..k7`, `mxcsr`, mnemonics, symbols, APIs, commands) | `PgUp` / `PgDn`: scroll log | `:xmm` / `:ymm` / `:zmm` (toggle SSE/AVX/AVX-512 panel via `CONTEXT_XSTATE` / `NT_X86_XSTATE` or Unicorn) | `:mem <addr|reg|sym> [n]` | `:dis [addr|reg|sym] [n]` | `:reg <name>=<val>` (supports GPR, `xmm*`, `ymm*`, `zmm*`, `k0..k7`, `mxcsr`) | `:undo` | `:reset` | `:save <file>` | `:load <file>` | `:stdin <text>` | `:exports` | `:statics` | `:clear` | `Ctrl-C` / `:q`: quit
 
 ### NASM-Style Static Sections & Directives
 
