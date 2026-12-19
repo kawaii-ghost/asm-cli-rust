@@ -119,6 +119,8 @@ fn flush_plain_block(m: &mut Machine<'_>, lines: &[String], stdout: &mut io::Std
             }
             if let Some(err) = exec_error {
                 println!("execution error: {}", err);
+            } else if let Some(warn) = m.take_exec_warning() {
+                println!("execution warning: {}", warn);
             }
             let out = m.drain_child_output();
             if !out.is_empty() {

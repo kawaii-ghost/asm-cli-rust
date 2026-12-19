@@ -1175,6 +1175,8 @@ impl TuiApp {
                     StartExecResult::Immediate(res) => {
                         if let Err(err) = res {
                             self.push_log(LogKind::Error, format!("execution error: {}", err));
+                        } else if let Some(warn) = machine.take_exec_warning() {
+                            self.push_log(LogKind::Error, format!("execution warning: {}", warn));
                         }
                         self.drain_and_log_stdout(machine);
                         self.refresh_snapshots(machine);
@@ -1288,6 +1290,8 @@ impl TuiApp {
                 }
                 if let Some(err) = exec_error {
                     self.push_log(LogKind::Error, format!("execution error: {}", err));
+                } else if let Some(warn) = machine.take_exec_warning() {
+                    self.push_log(LogKind::Error, format!("execution warning: {}", warn));
                 }
                 self.drain_and_log_stdout(machine);
                 self.refresh_snapshots(machine);
@@ -1830,6 +1834,71 @@ impl TuiApp {
     }
 }
 
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+enum InputEvent {
+    Key(KeyEvent),
+    Resize,
+}
+
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn spawn_input_thread<F>(notify: F) -> Arc<Mutex<VecDeque<InputEvent>>>
+where
+    F: Fn() + Send + 'static,
+{
+    let input_queue: Arc<Mutex<VecDeque<InputEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let tx_queue = Arc::clone(&input_queue);
+    let _ = thread::Builder::new()
+        .name("tui-console-input".to_string())
+        .spawn(move || {
+            while let Ok(ev) = event::read() {
+                let queued = match ev {
+                    Event::Key(key) => Some(InputEvent::Key(key)),
+                    Event::Resize(_, _) => Some(InputEvent::Resize),
+                    _ => None,
+                };
+                if let Some(item) = queued {
+                    if let Ok(mut q) = tx_queue.lock() {
+                        q.push_back(item);
+                    }
+                    notify();
+                }
+            }
+        });
+    input_queue
+}
+
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn drain_input_queue(
+    input_queue: &Arc<Mutex<VecDeque<InputEvent>>>,
+    app: &mut TuiApp,
+    machine: &mut Machine<'_>,
+) {
+    loop {
+        let next = input_queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some(item) = next else {
+            break;
+        };
+        match item {
+            InputEvent::Key(key) => {
+                app.handle_key(key, machine);
+                if app.should_quit {
+                    break;
+                }
+            }
+            InputEvent::Resize => {}
+        }
+    }
+}
+
 pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()> {
     let mut app = TuiApp::new(machine, syntax_label);
 
@@ -1839,22 +1908,11 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
         let shared_notifier = Arc::new(Mutex::new(notifier));
         app.iocp_notifier = Some(Arc::clone(&shared_notifier));
         let tx_notifier = Arc::clone(&shared_notifier);
-        let input_queue: Arc<Mutex<VecDeque<KeyEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let tx_queue = Arc::clone(&input_queue);
-        let _input_thread = thread::Builder::new()
-            .name("tui-console-input".to_string())
-            .spawn(move || {
-                while let Ok(ev) = event::read() {
-                    if let Event::Key(key) = ev {
-                        if let Ok(mut q) = tx_queue.lock() {
-                            q.push_back(key);
-                        }
-                        if let Ok(n) = tx_notifier.lock() {
-                            n.notify();
-                        }
-                    }
-                }
-            });
+        let input_queue = spawn_input_thread(move || {
+            if let Ok(n) = tx_notifier.lock() {
+                n.notify();
+            }
+        });
 
         return ratatui::run(|terminal| {
             loop {
@@ -1869,16 +1927,9 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
                     Some(IocpEvent::ExecDone(res)) => {
                         app.on_async_exec_finished(res, machine);
                     }
-                    Some(IocpEvent::UserWakeup) => loop {
-                        let next_key = input_queue.lock().ok().and_then(|mut q| q.pop_front());
-                        let Some(key) = next_key else {
-                            break;
-                        };
-                        app.handle_key(key, machine);
-                        if app.should_quit {
-                            break;
-                        }
-                    },
+                    Some(IocpEvent::UserWakeup) => {
+                        drain_input_queue(&input_queue, &mut app, machine);
+                    }
                     None => {}
                 }
                 if app.should_quit {
@@ -1894,22 +1945,11 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
         let shared_notifier = Arc::new(Mutex::new(notifier));
         app.epoll_notifier = Some(Arc::clone(&shared_notifier));
         let tx_notifier = Arc::clone(&shared_notifier);
-        let input_queue: Arc<Mutex<VecDeque<KeyEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let tx_queue = Arc::clone(&input_queue);
-        let _input_thread = thread::Builder::new()
-            .name("tui-console-input".to_string())
-            .spawn(move || {
-                while let Ok(ev) = event::read() {
-                    if let Event::Key(key) = ev {
-                        if let Ok(mut q) = tx_queue.lock() {
-                            q.push_back(key);
-                        }
-                        if let Ok(n) = tx_notifier.lock() {
-                            n.notify();
-                        }
-                    }
-                }
-            });
+        let input_queue = spawn_input_thread(move || {
+            if let Ok(n) = tx_notifier.lock() {
+                n.notify();
+            }
+        });
 
         return ratatui::run(|terminal| {
             loop {
@@ -1924,16 +1964,9 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
                     Some(EpollEvent::ExecDone(res)) => {
                         app.on_async_exec_finished(res, machine);
                     }
-                    Some(EpollEvent::UserWakeup) => loop {
-                        let next_key = input_queue.lock().ok().and_then(|mut q| q.pop_front());
-                        let Some(key) = next_key else {
-                            break;
-                        };
-                        app.handle_key(key, machine);
-                        if app.should_quit {
-                            break;
-                        }
-                    },
+                    Some(EpollEvent::UserWakeup) => {
+                        drain_input_queue(&input_queue, &mut app, machine);
+                    }
                     None => {}
                 }
                 if app.should_quit {
