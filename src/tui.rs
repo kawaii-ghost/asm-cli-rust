@@ -94,6 +94,7 @@ impl TuiApp {
         let ymm = machine.capture_ymm();
         let zmm = machine.capture_zmm();
         let stack = machine.capture_stack(8);
+        #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(unused_mut))]
         let mut logs = vec![LogLine {
             kind: LogKind::Info,
             text: format!(
