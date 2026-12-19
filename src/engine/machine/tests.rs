@@ -1020,3 +1020,48 @@ fn test_intel_radix_immune_to_keystone_heap_reuse() {
         assert_eq!(fresh.reg_read_by_name("rax").unwrap(), 10);
     }
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn test_native_win_exit_process_with_standard_prologue() {
+    let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+        .expect("spawn native win64 child");
+
+    // Native x64 starts at function-entry alignment (RSP % 16 == 8, like entering `main`).
+    let rsp0 = m.reg_read_by_name("rsp").unwrap();
+    let rbp0 = m.reg_read_by_name("rbp").unwrap();
+    assert_eq!(rsp0 % 16, 8);
+    assert_eq!(rbp0 % 16, 0);
+
+    // Compiler-style prologue (`sub rsp, 40`) aligns RSP to 16 bytes before `call ExitProcess`,
+    // avoiding `#GP` / `0xc0000005` on `movdqa [rbp], xmm0` inside `kernelbase.dll`.
+    let enc = m
+        .asm_verified(
+            "sub rsp, 40; xor ecx, ecx; call ExitProcess",
+            m.code_address(),
+        )
+        .expect("assemble ExitProcess sequence");
+    let err = m.execute_instruction(enc.bytes).unwrap_err();
+    assert!(
+        err.contains("child process exited with code 0"),
+        "expected clean exit code 0, got: {}",
+        err
+    );
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn test_native_win_top_level_ret_exits_with_eax() {
+    let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+        .expect("spawn native win64 child");
+
+    let enc = m
+        .asm_verified("mov eax, 42; ret", m.code_address())
+        .expect("assemble top-level ret");
+    let err = m.execute_instruction(enc.bytes).unwrap_err();
+    assert!(
+        err.contains("child process exited with code 42") && err.contains(":reset"),
+        "expected clean exit code 42 with :reset hint via top-level ret, got: {}",
+        err
+    );
+}
