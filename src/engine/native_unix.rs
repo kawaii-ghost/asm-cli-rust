@@ -15,6 +15,64 @@ const ARENA_SIZE: usize = BSS_OFFSET + STATIC_SECTION_SIZE; // 320 KiB total are
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 const NT_PRSTATUS: usize = 1;
 const NT_PRFPREG: usize = 2;
+const NT_X86_XSTATE: usize = 0x202;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct XStateLayout {
+    total_size: usize,
+    avx_offset: Option<usize>,
+    kmask_offset: Option<usize>,
+    zmm_hi256_offset: Option<usize>,
+    hi16_zmm_offset: Option<usize>,
+}
+
+impl XStateLayout {
+    fn detect() -> Self {
+        let has_avx = std::is_x86_feature_detected!("avx");
+        let has_avx512 = std::is_x86_feature_detected!("avx512f");
+        if !has_avx && !has_avx512 {
+            return Self::default();
+        }
+        let leaf0 = unsafe { std::arch::x86_64::__cpuid_count(0x0D, 0) };
+        let total_size = (leaf0.ebx as usize).max(576);
+        let query_comp = |subleaf: u32, min_size: usize| -> Option<usize> {
+            let res = unsafe { std::arch::x86_64::__cpuid_count(0x0D, subleaf) };
+            let sz = res.eax as usize;
+            let off = res.ebx as usize;
+            if sz >= min_size && off >= 576 && off + min_size <= total_size {
+                Some(off)
+            } else {
+                None
+            }
+        };
+        Self {
+            total_size,
+            avx_offset: if has_avx { query_comp(2, 256) } else { None },
+            kmask_offset: if has_avx512 { query_comp(5, 64) } else { None },
+            zmm_hi256_offset: if has_avx512 { query_comp(6, 512) } else { None },
+            hi16_zmm_offset: if has_avx512 {
+                query_comp(7, 1024)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimdState {
+    zmm: [[u8; 64]; 32],
+    k: [u64; 8],
+}
+
+impl Default for SimdState {
+    fn default() -> Self {
+        Self {
+            zmm: [[0u8; 64]; 32],
+            k: [0u64; 8],
+        }
+    }
+}
 
 unsafe extern "C" {
     static environ: *const *mut c_char;
@@ -99,6 +157,9 @@ pub struct NativeUnix64 {
     code_base: u64,
     last_regs: libc::user_regs_struct,
     last_fpregs: libc::user_fpregs_struct,
+    xstate_layout: XStateLayout,
+    last_xstate: Vec<u8>,
+    last_simd: SimdState,
     exited: Option<i32>,
 }
 
@@ -254,6 +315,7 @@ impl NativeUnix64 {
         }
         let code_base = u64::from_le_bytes(addr_buf);
 
+        let xstate_layout = XStateLayout::detect();
         let mut instance = Self {
             child_pid,
             stdin_write_fd: in_write_fd,
@@ -261,6 +323,9 @@ impl NativeUnix64 {
             code_base,
             last_regs: unsafe { zeroed() },
             last_fpregs: unsafe { zeroed() },
+            last_xstate: vec![0u8; xstate_layout.total_size],
+            xstate_layout,
+            last_simd: SimdState::default(),
             exited: None,
         };
 
@@ -683,12 +748,64 @@ impl NativeUnix64 {
         self.last_fpregs.xmm_space[base + 2] = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         self.last_fpregs.xmm_space[base + 3] =
             u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-        self.apply_fpregs()
+        self.last_simd.zmm[idx][0..16].copy_from_slice(&bytes);
+        self.apply_simd()
+    }
+
+    pub fn read_ymm(&self) -> ([[u8; 32]; 16], u32) {
+        let mut regs = [[0u8; 32]; 16];
+        for (i, slot) in regs.iter_mut().enumerate() {
+            slot.copy_from_slice(&self.last_simd.zmm[i][0..32]);
+        }
+        (regs, self.last_fpregs.mxcsr)
+    }
+
+    pub fn write_ymm(&mut self, idx: usize, val: [u8; 32]) -> Result<(), String> {
+        if idx >= 16 {
+            return Err(format!("invalid ymm index: {}", idx));
+        }
+        self.last_simd.zmm[idx][0..32].copy_from_slice(&val);
+        let base = idx * 4;
+        self.last_fpregs.xmm_space[base] = u32::from_le_bytes(val[0..4].try_into().unwrap());
+        self.last_fpregs.xmm_space[base + 1] = u32::from_le_bytes(val[4..8].try_into().unwrap());
+        self.last_fpregs.xmm_space[base + 2] = u32::from_le_bytes(val[8..12].try_into().unwrap());
+        self.last_fpregs.xmm_space[base + 3] = u32::from_le_bytes(val[12..16].try_into().unwrap());
+        self.apply_simd()
+    }
+
+    pub fn read_zmm(&self) -> ([[u8; 64]; 32], [u64; 8], u32) {
+        (self.last_simd.zmm, self.last_simd.k, self.last_fpregs.mxcsr)
+    }
+
+    pub fn write_zmm(&mut self, idx: usize, val: [u8; 64]) -> Result<(), String> {
+        if idx >= 32 {
+            return Err(format!("invalid zmm index: {}", idx));
+        }
+        self.last_simd.zmm[idx] = val;
+        if idx < 16 {
+            let base = idx * 4;
+            self.last_fpregs.xmm_space[base] = u32::from_le_bytes(val[0..4].try_into().unwrap());
+            self.last_fpregs.xmm_space[base + 1] =
+                u32::from_le_bytes(val[4..8].try_into().unwrap());
+            self.last_fpregs.xmm_space[base + 2] =
+                u32::from_le_bytes(val[8..12].try_into().unwrap());
+            self.last_fpregs.xmm_space[base + 3] =
+                u32::from_le_bytes(val[12..16].try_into().unwrap());
+        }
+        self.apply_simd()
+    }
+
+    pub fn write_k(&mut self, idx: usize, val: u64) -> Result<(), String> {
+        if idx >= 8 {
+            return Err(format!("invalid opmask k index: {}", idx));
+        }
+        self.last_simd.k[idx] = val;
+        self.apply_simd()
     }
 
     pub fn write_mxcsr(&mut self, val: u32) -> Result<(), String> {
         self.last_fpregs.mxcsr = val;
-        self.apply_fpregs()
+        self.apply_simd()
     }
 
     fn refresh_regs(&mut self) -> Result<(), String> {
@@ -722,7 +839,136 @@ impl NativeUnix64 {
                 (&raw mut fp_iov).cast::<c_void>(),
             );
         }
+
+        // Populate base 128-bit XMM state from FXSAVE, then overlay YMM/ZMM/K from NT_X86_XSTATE.
+        self.last_simd = SimdState::default();
+        let (xmm_regs, _) = self.read_xmm();
+        for (slot, val) in self.last_simd.zmm.iter_mut().zip(xmm_regs.iter()) {
+            slot[0..16].copy_from_slice(&val.to_le_bytes());
+        }
+        if self.xstate_layout.total_size >= 576 {
+            self.last_xstate.fill(0);
+            let mut xs_iov = libc::iovec {
+                iov_base: self.last_xstate.as_mut_ptr().cast(),
+                iov_len: self.last_xstate.len(),
+            };
+            let xs_rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    self.child_pid,
+                    NT_X86_XSTATE as *mut c_void,
+                    (&raw mut xs_iov).cast::<c_void>(),
+                )
+            };
+            if xs_rc == 0 && xs_iov.iov_len >= 520 {
+                let len = xs_iov.iov_len;
+                let xstate_bv = u64::from_le_bytes(self.last_xstate[512..520].try_into().unwrap());
+                if (xstate_bv & (1u64 << 2)) != 0
+                    && let Some(off) = self.xstate_layout.avx_offset
+                    && off + 256 <= len
+                {
+                    for (i, slot) in self.last_simd.zmm.iter_mut().take(16).enumerate() {
+                        slot[16..32]
+                            .copy_from_slice(&self.last_xstate[off + i * 16..off + (i + 1) * 16]);
+                    }
+                }
+                if (xstate_bv & (1u64 << 5)) != 0
+                    && let Some(off) = self.xstate_layout.kmask_offset
+                    && off + 64 <= len
+                {
+                    for (i, slot) in self.last_simd.k.iter_mut().enumerate() {
+                        *slot = u64::from_le_bytes(
+                            self.last_xstate[off + i * 8..off + (i + 1) * 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                    }
+                }
+                if (xstate_bv & (1u64 << 6)) != 0
+                    && let Some(off) = self.xstate_layout.zmm_hi256_offset
+                    && off + 512 <= len
+                {
+                    for (i, slot) in self.last_simd.zmm.iter_mut().take(16).enumerate() {
+                        slot[32..64]
+                            .copy_from_slice(&self.last_xstate[off + i * 32..off + (i + 1) * 32]);
+                    }
+                }
+                if (xstate_bv & (1u64 << 7)) != 0
+                    && let Some(off) = self.xstate_layout.hi16_zmm_offset
+                    && off + 1024 <= len
+                {
+                    for (i, slot) in self.last_simd.zmm[16..32].iter_mut().enumerate() {
+                        slot[0..64]
+                            .copy_from_slice(&self.last_xstate[off + i * 64..off + (i + 1) * 64]);
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn apply_simd(&mut self) -> Result<(), String> {
+        if self.xstate_layout.total_size >= 576 && self.last_xstate.len() >= 576 {
+            self.last_xstate[24..28].copy_from_slice(&self.last_fpregs.mxcsr.to_le_bytes());
+            for (i, reg) in self.last_simd.zmm.iter().take(16).enumerate() {
+                self.last_xstate[160 + i * 16..160 + (i + 1) * 16].copy_from_slice(&reg[0..16]);
+            }
+            let mut xstate_bv =
+                u64::from_le_bytes(self.last_xstate[512..520].try_into().unwrap()) | (1u64 << 1);
+            if let Some(off) = self.xstate_layout.avx_offset
+                && off + 256 <= self.last_xstate.len()
+            {
+                for (i, reg) in self.last_simd.zmm.iter().take(16).enumerate() {
+                    self.last_xstate[off + i * 16..off + (i + 1) * 16]
+                        .copy_from_slice(&reg[16..32]);
+                }
+                xstate_bv |= 1u64 << 2;
+            }
+            if let Some(off) = self.xstate_layout.kmask_offset
+                && off + 64 <= self.last_xstate.len()
+            {
+                for (i, &kval) in self.last_simd.k.iter().enumerate() {
+                    self.last_xstate[off + i * 8..off + (i + 1) * 8]
+                        .copy_from_slice(&kval.to_le_bytes());
+                }
+                xstate_bv |= 1u64 << 5;
+            }
+            if let Some(off) = self.xstate_layout.zmm_hi256_offset
+                && off + 512 <= self.last_xstate.len()
+            {
+                for (i, reg) in self.last_simd.zmm.iter().take(16).enumerate() {
+                    self.last_xstate[off + i * 32..off + (i + 1) * 32]
+                        .copy_from_slice(&reg[32..64]);
+                }
+                xstate_bv |= 1u64 << 6;
+            }
+            if let Some(off) = self.xstate_layout.hi16_zmm_offset
+                && off + 1024 <= self.last_xstate.len()
+            {
+                for (i, reg) in self.last_simd.zmm[16..32].iter().enumerate() {
+                    self.last_xstate[off + i * 64..off + (i + 1) * 64].copy_from_slice(&reg[0..64]);
+                }
+                xstate_bv |= 1u64 << 7;
+            }
+            self.last_xstate[512..520].copy_from_slice(&xstate_bv.to_le_bytes());
+
+            let mut xs_iov = libc::iovec {
+                iov_base: self.last_xstate.as_mut_ptr().cast(),
+                iov_len: self.last_xstate.len(),
+            };
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_SETREGSET,
+                    self.child_pid,
+                    NT_X86_XSTATE as *mut c_void,
+                    (&raw mut xs_iov).cast::<c_void>(),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        self.apply_fpregs()
     }
 
     fn apply_fpregs(&mut self) -> Result<(), String> {

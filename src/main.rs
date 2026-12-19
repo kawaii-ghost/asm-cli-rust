@@ -200,6 +200,14 @@ fn handle_plain_top_level_line(
         m.print_xmm();
         return false;
     }
+    if trimmed == ":ymm" {
+        m.print_ymm();
+        return false;
+    }
+    if trimmed == ":zmm" {
+        m.print_zmm();
+        return false;
+    }
     if trimmed == ":undo" {
         match m.undo() {
             Ok(left) => {
@@ -291,7 +299,15 @@ fn handle_plain_top_level_line(
                     Ok(summary) => {
                         println!("[reg] {}", summary);
                         let lower = name.trim().to_ascii_lowercase();
-                        if lower.starts_with("xmm") || lower == "mxcsr" {
+                        if lower.starts_with("zmm")
+                            || (lower.starts_with('k')
+                                && lower.len() == 2
+                                && lower.as_bytes()[1].is_ascii_digit())
+                        {
+                            m.print_zmm();
+                        } else if lower.starts_with("ymm") {
+                            m.print_ymm();
+                        } else if lower.starts_with("xmm") || lower == "mxcsr" {
                             m.print_xmm();
                         } else {
                             m.print_register();

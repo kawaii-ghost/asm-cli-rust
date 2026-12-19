@@ -20,10 +20,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_FLOATING_POINT_AMD64, CONTEXT_INTEGER_AMD64,
-    CONTEXT_SEGMENTS_AMD64, CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT,
-    DebugBreakProcess, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT,
-    FlushInstructionCache, GetThreadContext, LOAD_DLL_DEBUG_EVENT, ReadProcessMemory,
-    SetThreadContext, WaitForDebugEvent, WriteProcessMemory,
+    CONTEXT_SEGMENTS_AMD64, CONTEXT_XSTATE_AMD64, CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent,
+    DEBUG_EVENT, DebugBreakProcess, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT,
+    EXIT_PROCESS_DEBUG_EVENT, FlushInstructionCache, GetEnabledXStateFeatures, GetThreadContext,
+    GetXStateFeaturesMask, InitializeContext2, LOAD_DLL_DEBUG_EVENT, LocateXStateFeature,
+    ReadProcessMemory, SetThreadContext, SetXStateFeaturesMask, WaitForDebugEvent,
+    WriteProcessMemory,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -63,6 +65,14 @@ const CONTEXT_MASK: u32 = CONTEXT_CONTROL_AMD64
     | CONTEXT_INTEGER_AMD64
     | CONTEXT_SEGMENTS_AMD64
     | CONTEXT_FLOATING_POINT_AMD64;
+
+const XSTATE_AVX: u32 = 2;
+const XSTATE_AVX512_KMASK: u32 = 5;
+const XSTATE_AVX512_ZMM_H: u32 = 6;
+const XSTATE_AVX512_ZMM: u32 = 7;
+const XSTATE_MASK_AVX: u64 = 1u64 << XSTATE_AVX;
+const XSTATE_MASK_AVX512: u64 =
+    (1u64 << XSTATE_AVX512_KMASK) | (1u64 << XSTATE_AVX512_ZMM_H) | (1u64 << XSTATE_AVX512_ZMM);
 const IOCP_KEY_STDOUT: usize = 1;
 const IOCP_KEY_EXEC_DONE: usize = 2;
 const IOCP_KEY_USER: usize = 3;
@@ -105,6 +115,7 @@ struct OverlappedRead {
 struct ExecCompletion {
     result: Result<(), String>,
     ctx: AlignedContext,
+    simd: SimdState,
     exited: Option<u32>,
 }
 
@@ -113,6 +124,7 @@ enum DebugCmd {
         entry_rip: u64,
         expected_bp: u64,
         ctx: Box<AlignedContext>,
+        simd: Box<SimdState>,
         sync_done: Option<mpsc::Sender<ExecCompletion>>,
     },
     Shutdown,
@@ -123,6 +135,7 @@ struct SpawnInit {
     process_handle: SendHandle,
     thread_handle: SendHandle,
     initial_ctx: AlignedContext,
+    initial_simd: SimdState,
 }
 
 /// Exported Windows API function names resolved for assembly symbol substitution.
@@ -194,6 +207,238 @@ impl Default for AlignedContext {
     }
 }
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
+
+#[derive(Clone, Debug)]
+struct SimdState {
+    zmm: [[u8; 64]; 32],
+    k: [u64; 8],
+}
+
+impl Default for SimdState {
+    fn default() -> Self {
+        Self {
+            zmm: [[0u8; 64]; 32],
+            k: [0u64; 8],
+        }
+    }
+}
+
+struct XStateBuffer {
+    _storage: Vec<Aligned64>,
+    ctx_ptr: *mut CONTEXT,
+    flags: u32,
+    want_mask: u64,
+}
+
+impl XStateBuffer {
+    fn new() -> Result<Self, String> {
+        let enabled = unsafe { GetEnabledXStateFeatures() };
+        let want_mask = enabled & (XSTATE_MASK_AVX | XSTATE_MASK_AVX512);
+        let flags = if want_mask != 0 {
+            CONTEXT_MASK | CONTEXT_XSTATE_AMD64
+        } else {
+            CONTEXT_MASK
+        };
+
+        let mut len: u32 = 0;
+        let mut dummy: *mut CONTEXT = null_mut();
+        unsafe {
+            InitializeContext2(null_mut(), flags, &mut dummy, &mut len, want_mask);
+        }
+        if len == 0 {
+            return Err(format!(
+                "InitializeContext2(size query) failed with Win32 error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        let chunks = (len as usize).div_ceil(64).max(1);
+        let mut storage = vec![Aligned64([0u8; 64]); chunks];
+        let mut ctx_ptr: *mut CONTEXT = null_mut();
+        let ok = unsafe {
+            InitializeContext2(
+                storage.as_mut_ptr().cast(),
+                flags,
+                &mut ctx_ptr,
+                &mut len,
+                want_mask,
+            )
+        };
+        if ok == 0 || ctx_ptr.is_null() {
+            return Err(format!(
+                "InitializeContext2 failed with Win32 error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        if want_mask != 0 {
+            let ok_mask = unsafe { SetXStateFeaturesMask(ctx_ptr, want_mask) };
+            if ok_mask == 0 {
+                return Err(format!(
+                    "SetXStateFeaturesMask failed with Win32 error {}",
+                    unsafe { GetLastError() }
+                ));
+            }
+        }
+        Ok(Self {
+            _storage: storage,
+            ctx_ptr,
+            flags,
+            want_mask,
+        })
+    }
+}
+
+fn read_thread_context_xstate(thread: HANDLE) -> Result<(AlignedContext, SimdState), String> {
+    let xbuf = XStateBuffer::new()?;
+    let ok = unsafe { GetThreadContext(thread, xbuf.ctx_ptr) };
+    if ok == 0 {
+        return Err(format!(
+            "GetThreadContext failed with Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    let ctx = AlignedContext(unsafe { *xbuf.ctx_ptr });
+    let mut simd = SimdState::default();
+
+    let flt = unsafe { &ctx.0.Anonymous.FltSave };
+    for i in 0..16 {
+        let m = flt.XmmRegisters[i];
+        simd.zmm[i][0..8].copy_from_slice(&m.Low.to_le_bytes());
+        simd.zmm[i][8..16].copy_from_slice(&(m.High as u64).to_le_bytes());
+    }
+
+    if xbuf.want_mask != 0 {
+        let mut present_mask: u64 = 0;
+        let got_mask = unsafe { GetXStateFeaturesMask(xbuf.ctx_ptr, &mut present_mask) };
+        if got_mask != 0 {
+            if (present_mask & XSTATE_MASK_AVX) != 0 {
+                let mut flen: u32 = 0;
+                let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX, &mut flen) };
+                if !ptr.is_null() && flen >= 256 {
+                    let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 256) };
+                    for i in 0..16 {
+                        simd.zmm[i][16..32].copy_from_slice(&src[i * 16..(i + 1) * 16]);
+                    }
+                }
+            }
+            if (present_mask & (1u64 << XSTATE_AVX512_KMASK)) != 0 {
+                let mut flen: u32 = 0;
+                let ptr =
+                    unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_KMASK, &mut flen) };
+                if !ptr.is_null() && flen >= 64 {
+                    let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 64) };
+                    for i in 0..8 {
+                        simd.k[i] = u64::from_le_bytes(src[i * 8..(i + 1) * 8].try_into().unwrap());
+                    }
+                }
+            }
+            if (present_mask & (1u64 << XSTATE_AVX512_ZMM_H)) != 0 {
+                let mut flen: u32 = 0;
+                let ptr =
+                    unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM_H, &mut flen) };
+                if !ptr.is_null() && flen >= 512 {
+                    let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 512) };
+                    for i in 0..16 {
+                        simd.zmm[i][32..64].copy_from_slice(&src[i * 32..(i + 1) * 32]);
+                    }
+                }
+            }
+            if (present_mask & (1u64 << XSTATE_AVX512_ZMM)) != 0 {
+                let mut flen: u32 = 0;
+                let ptr =
+                    unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM, &mut flen) };
+                if !ptr.is_null() && flen >= 1024 {
+                    let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 1024) };
+                    for i in 0..16 {
+                        simd.zmm[16 + i][0..64].copy_from_slice(&src[i * 64..(i + 1) * 64]);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((ctx, simd))
+}
+
+fn write_thread_context_xstate(
+    thread: HANDLE,
+    ctx: &AlignedContext,
+    simd: &SimdState,
+) -> Result<(), String> {
+    let xbuf = XStateBuffer::new()?;
+    unsafe {
+        *xbuf.ctx_ptr = ctx.0;
+        (*xbuf.ctx_ptr).ContextFlags = xbuf.flags;
+        for (i, reg) in simd.zmm.iter().enumerate().take(16) {
+            let m = &mut (*xbuf.ctx_ptr).Anonymous.FltSave.XmmRegisters[i];
+            m.Low = u64::from_le_bytes(reg[0..8].try_into().unwrap());
+            m.High = u64::from_le_bytes(reg[8..16].try_into().unwrap()) as i64;
+        }
+    }
+
+    if xbuf.want_mask != 0 {
+        let ok_mask = unsafe { SetXStateFeaturesMask(xbuf.ctx_ptr, xbuf.want_mask) };
+        if ok_mask == 0 {
+            return Err(format!(
+                "SetXStateFeaturesMask(write) failed with Win32 error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        if (xbuf.want_mask & XSTATE_MASK_AVX) != 0 {
+            let mut flen: u32 = 0;
+            let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX, &mut flen) };
+            if !ptr.is_null() && flen >= 256 {
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 256) };
+                for i in 0..16 {
+                    dst[i * 16..(i + 1) * 16].copy_from_slice(&simd.zmm[i][16..32]);
+                }
+            }
+        }
+        if (xbuf.want_mask & (1u64 << XSTATE_AVX512_KMASK)) != 0 {
+            let mut flen: u32 = 0;
+            let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_KMASK, &mut flen) };
+            if !ptr.is_null() && flen >= 64 {
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 64) };
+                for i in 0..8 {
+                    dst[i * 8..(i + 1) * 8].copy_from_slice(&simd.k[i].to_le_bytes());
+                }
+            }
+        }
+        if (xbuf.want_mask & (1u64 << XSTATE_AVX512_ZMM_H)) != 0 {
+            let mut flen: u32 = 0;
+            let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM_H, &mut flen) };
+            if !ptr.is_null() && flen >= 512 {
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 512) };
+                for i in 0..16 {
+                    dst[i * 32..(i + 1) * 32].copy_from_slice(&simd.zmm[i][32..64]);
+                }
+            }
+        }
+        if (xbuf.want_mask & (1u64 << XSTATE_AVX512_ZMM)) != 0 {
+            let mut flen: u32 = 0;
+            let ptr = unsafe { LocateXStateFeature(xbuf.ctx_ptr, XSTATE_AVX512_ZMM, &mut flen) };
+            if !ptr.is_null() && flen >= 1024 {
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024) };
+                for i in 0..16 {
+                    dst[i * 64..(i + 1) * 64].copy_from_slice(&simd.zmm[16 + i][0..64]);
+                }
+            }
+        }
+    }
+
+    let ok = unsafe { SetThreadContext(thread, xbuf.ctx_ptr) };
+    if ok == 0 {
+        return Err(format!(
+            "SetThreadContext failed with Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(())
+}
+
 #[repr(C)]
 struct ThreadBasicInformation {
     exit_status: i32,
@@ -247,6 +492,7 @@ pub struct NativeWin64 {
     exports: Vec<ExportedSymbol>,
     export_map: HashMap<&'static str, usize>,
     last_ctx: AlignedContext,
+    last_simd: SimdState,
     exited: Option<u32>,
     teb_address: Option<u64>,
 }
@@ -437,6 +683,7 @@ impl NativeWin64 {
             exports: Vec::new(),
             export_map: HashMap::new(),
             last_ctx: init.initial_ctx,
+            last_simd: init.initial_simd,
             exited: None,
             teb_address: None,
         };
@@ -661,6 +908,7 @@ impl NativeWin64 {
                         .and_then(|mut guard| guard.take());
                     if let Some(comp) = comp {
                         self.last_ctx = comp.ctx;
+                        self.last_simd = comp.simd;
                         if comp.exited.is_some() {
                             self.exited = comp.exited;
                         }
@@ -812,6 +1060,7 @@ impl NativeWin64 {
             entry_rip,
             expected_bp,
             ctx: Box::new(self.last_ctx),
+            simd: Box::new(self.last_simd.clone()),
             sync_done: None,
         })
         .map_err(|_| "debugger thread channel closed".to_string())?;
@@ -910,6 +1159,7 @@ impl NativeWin64 {
             entry_rip,
             expected_bp,
             ctx: Box::new(self.last_ctx),
+            simd: Box::new(self.last_simd.clone()),
             sync_done: Some(done_tx),
         })
         .map_err(|_| "debugger thread channel closed".to_string())?;
@@ -917,6 +1167,7 @@ impl NativeWin64 {
         match done_rx.recv_timeout(EXEC_TIMEOUT) {
             Ok(comp) => {
                 self.last_ctx = comp.ctx;
+                self.last_simd = comp.simd;
                 if comp.exited.is_some() {
                     self.exited = comp.exited;
                 }
@@ -926,6 +1177,7 @@ impl NativeWin64 {
                 self.request_interrupt();
                 if let Ok(comp) = done_rx.recv_timeout(Duration::from_secs(2)) {
                     self.last_ctx = comp.ctx;
+                    self.last_simd = comp.simd;
                     if comp.exited.is_some() {
                         self.exited = comp.exited;
                     }
@@ -1020,6 +1272,57 @@ impl NativeWin64 {
             m.Low = val as u64;
             m.High = (val >> 64) as u64 as i64;
         }
+        self.last_simd.zmm[idx][0..16].copy_from_slice(&val.to_le_bytes());
+        self.apply_context()
+    }
+
+    pub fn read_ymm(&self) -> ([[u8; 32]; 16], u32) {
+        let mut regs = [[0u8; 32]; 16];
+        for (i, slot) in regs.iter_mut().enumerate() {
+            slot.copy_from_slice(&self.last_simd.zmm[i][0..32]);
+        }
+        let (_, mxcsr) = self.read_xmm();
+        (regs, mxcsr)
+    }
+
+    pub fn write_ymm(&mut self, idx: usize, val: [u8; 32]) -> Result<(), String> {
+        if idx >= 16 {
+            return Err(format!("invalid ymm index: {}", idx));
+        }
+        self.last_simd.zmm[idx][0..32].copy_from_slice(&val);
+        unsafe {
+            let m = &mut self.last_ctx.0.Anonymous.FltSave.XmmRegisters[idx];
+            m.Low = u64::from_le_bytes(val[0..8].try_into().unwrap());
+            m.High = u64::from_le_bytes(val[8..16].try_into().unwrap()) as i64;
+        }
+        self.apply_context()
+    }
+
+    pub fn read_zmm(&self) -> ([[u8; 64]; 32], [u64; 8], u32) {
+        let (_, mxcsr) = self.read_xmm();
+        (self.last_simd.zmm, self.last_simd.k, mxcsr)
+    }
+
+    pub fn write_zmm(&mut self, idx: usize, val: [u8; 64]) -> Result<(), String> {
+        if idx >= 32 {
+            return Err(format!("invalid zmm index: {}", idx));
+        }
+        self.last_simd.zmm[idx] = val;
+        if idx < 16 {
+            unsafe {
+                let m = &mut self.last_ctx.0.Anonymous.FltSave.XmmRegisters[idx];
+                m.Low = u64::from_le_bytes(val[0..8].try_into().unwrap());
+                m.High = u64::from_le_bytes(val[8..16].try_into().unwrap()) as i64;
+            }
+        }
+        self.apply_context()
+    }
+
+    pub fn write_k(&mut self, idx: usize, val: u64) -> Result<(), String> {
+        if idx >= 8 {
+            return Err(format!("invalid opmask k index: {}", idx));
+        }
+        self.last_simd.k[idx] = val;
         self.apply_context()
     }
 
@@ -1233,15 +1536,7 @@ impl NativeWin64 {
     }
 
     fn apply_context(&mut self) -> Result<(), String> {
-        self.last_ctx.0.ContextFlags = CONTEXT_MASK;
-        let ok = unsafe { SetThreadContext(self.thread_handle, &self.last_ctx.0) };
-        if ok == 0 {
-            return Err(format!(
-                "SetThreadContext failed with Win32 error {}",
-                unsafe { GetLastError() }
-            ));
-        }
-        Ok(())
+        write_thread_context_xstate(self.thread_handle, &self.last_ctx, &self.last_simd)
     }
 }
 
@@ -1368,21 +1663,18 @@ fn debugger_thread_main(
         return;
     }
 
-    let mut initial_ctx = AlignedContext::default();
-    initial_ctx.0.ContextFlags = CONTEXT_MASK;
-    if unsafe { GetThreadContext(pi.hThread, &mut initial_ctx.0) } == 0 {
-        let err = format!(
-            "GetThreadContext(init) failed with Win32 error {}",
-            unsafe { GetLastError() }
-        );
-        unsafe {
-            TerminateProcess(pi.hProcess, 1);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+    let (initial_ctx, initial_simd) = match read_thread_context_xstate(pi.hThread) {
+        Ok(pair) => pair,
+        Err(err) => {
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            let _ = init_tx.send(Err(err));
+            return;
         }
-        let _ = init_tx.send(Err(err));
-        return;
-    }
+    };
 
     if init_tx
         .send(Ok(SpawnInit {
@@ -1390,6 +1682,7 @@ fn debugger_thread_main(
             process_handle: SendHandle(pi.hProcess),
             thread_handle: SendHandle(pi.hThread),
             initial_ctx,
+            initial_simd,
         }))
         .is_err()
     {
@@ -1405,19 +1698,17 @@ fn debugger_thread_main(
                 entry_rip,
                 expected_bp,
                 ctx,
+                simd,
                 sync_done,
             } => {
                 let mut ctx = *ctx;
+                let simd = *simd;
                 ctx.0.Rip = entry_rip;
-                ctx.0.ContextFlags = CONTEXT_MASK;
-                let set_ok = unsafe { SetThreadContext(pi.hThread, &ctx.0) };
-                if set_ok == 0 {
+                if let Err(err) = write_thread_context_xstate(pi.hThread, &ctx, &simd) {
                     let comp = ExecCompletion {
-                        result: Err(format!(
-                            "SetThreadContext failed with Win32 error {}",
-                            unsafe { GetLastError() }
-                        )),
+                        result: Err(err),
                         ctx,
+                        simd,
                         exited: None,
                     };
                     deliver_completion(comp, sync_done, &shared_completion, iocp);
@@ -1432,6 +1723,7 @@ fn debugger_thread_main(
                             unsafe { GetLastError() }
                         )),
                         ctx,
+                        simd,
                         exited: None,
                     };
                     deliver_completion(comp, sync_done, &shared_completion, iocp);
@@ -1448,6 +1740,7 @@ fn debugger_thread_main(
                                 unsafe { GetLastError() }
                             )),
                             ctx,
+                            simd,
                             exited: None,
                         };
                     }
@@ -1460,23 +1753,23 @@ fn debugger_thread_main(
 
                             if ev.dwThreadId == main_tid || was_interrupted {
                                 last_event_tid = ev.dwThreadId;
-                                let mut fresh = AlignedContext::default();
-                                fresh.0.ContextFlags = CONTEXT_MASK;
-                                let got_ctx = unsafe { GetThreadContext(pi.hThread, &mut fresh.0) };
-                                if got_ctx == 0 {
-                                    break ExecCompletion {
-                                        result: Err(format!(
-                                            "GetThreadContext failed with Win32 error {}",
-                                            unsafe { GetLastError() }
-                                        )),
-                                        ctx,
-                                        exited: None,
+                                let (mut fresh, fresh_simd) =
+                                    match read_thread_context_xstate(pi.hThread) {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            break ExecCompletion {
+                                                result: Err(err),
+                                                ctx,
+                                                simd,
+                                                exited: None,
+                                            };
+                                        }
                                     };
-                                }
                                 if was_interrupted {
                                     break ExecCompletion {
                                         result: Err("execution interrupted".to_string()),
                                         ctx: fresh,
+                                        simd: fresh_simd,
                                         exited: None,
                                     };
                                 }
@@ -1489,6 +1782,7 @@ fn debugger_thread_main(
                                     break ExecCompletion {
                                         result: Ok(()),
                                         ctx: fresh,
+                                        simd: fresh_simd,
                                         exited: None,
                                     };
                                 }
@@ -1506,6 +1800,7 @@ fn debugger_thread_main(
                                 break ExecCompletion {
                                     result: Err(msg),
                                     ctx: fresh,
+                                    simd: fresh_simd,
                                     exited: None,
                                 };
                             } else {
@@ -1531,6 +1826,7 @@ fn debugger_thread_main(
                                     exit_code
                                 )),
                                 ctx,
+                                simd,
                                 exited: Some(exit_code),
                             };
                         }

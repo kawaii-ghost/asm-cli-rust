@@ -102,6 +102,130 @@ pub struct XmmSnapshot {
     pub mxcsr_changed: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct YmmEntry {
+    pub name: &'static str,
+    pub value: [u8; 32],
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct YmmSnapshot {
+    pub regs: Vec<YmmEntry>,
+    pub mxcsr: u32,
+    pub mxcsr_changed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ZmmEntry {
+    pub name: &'static str,
+    pub value: [u8; 64],
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct KMaskEntry {
+    pub name: &'static str,
+    pub value: u64,
+    pub changed: bool,
+}
+
+pub type ZmmState = ([[u8; 64]; 32], [u64; 8], u32);
+
+#[derive(Clone, Debug)]
+pub struct ZmmSnapshot {
+    pub regs: Vec<ZmmEntry>,
+    pub k_regs: Vec<KMaskEntry>,
+    pub mxcsr: u32,
+    pub mxcsr_changed: bool,
+}
+
+const YMM_NAMES: [&str; 16] = [
+    "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10",
+    "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
+];
+
+const ZMM_NAMES: [&str; 32] = [
+    "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9", "zmm10",
+    "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19", "zmm20",
+    "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30",
+    "zmm31",
+];
+
+const K_NAMES: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+
+const UNICORN_YMM_REGS: [RegisterX86; 16] = [
+    RegisterX86::YMM0,
+    RegisterX86::YMM1,
+    RegisterX86::YMM2,
+    RegisterX86::YMM3,
+    RegisterX86::YMM4,
+    RegisterX86::YMM5,
+    RegisterX86::YMM6,
+    RegisterX86::YMM7,
+    RegisterX86::YMM8,
+    RegisterX86::YMM9,
+    RegisterX86::YMM10,
+    RegisterX86::YMM11,
+    RegisterX86::YMM12,
+    RegisterX86::YMM13,
+    RegisterX86::YMM14,
+    RegisterX86::YMM15,
+];
+
+const UNICORN_ZMM_REGS: [RegisterX86; 32] = [
+    RegisterX86::ZMM0,
+    RegisterX86::ZMM1,
+    RegisterX86::ZMM2,
+    RegisterX86::ZMM3,
+    RegisterX86::ZMM4,
+    RegisterX86::ZMM5,
+    RegisterX86::ZMM6,
+    RegisterX86::ZMM7,
+    RegisterX86::ZMM8,
+    RegisterX86::ZMM9,
+    RegisterX86::ZMM10,
+    RegisterX86::ZMM11,
+    RegisterX86::ZMM12,
+    RegisterX86::ZMM13,
+    RegisterX86::ZMM14,
+    RegisterX86::ZMM15,
+    RegisterX86::ZMM16,
+    RegisterX86::ZMM17,
+    RegisterX86::ZMM18,
+    RegisterX86::ZMM19,
+    RegisterX86::ZMM20,
+    RegisterX86::ZMM21,
+    RegisterX86::ZMM22,
+    RegisterX86::ZMM23,
+    RegisterX86::ZMM24,
+    RegisterX86::ZMM25,
+    RegisterX86::ZMM26,
+    RegisterX86::ZMM27,
+    RegisterX86::ZMM28,
+    RegisterX86::ZMM29,
+    RegisterX86::ZMM30,
+    RegisterX86::ZMM31,
+];
+
+/// Format a little-endian SIMD register byte slice as big-endian hex grouped in 128-bit lanes (`_`).
+pub fn format_vec_hex(bytes_le: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + bytes_le.len() * 2 + bytes_le.len() / 16);
+    out.push_str("0x");
+    let lanes = bytes_le.len() / 16;
+    for lane_idx in (0..lanes).rev() {
+        if lane_idx + 1 < lanes {
+            out.push('_');
+        }
+        let lane = &bytes_le[lane_idx * 16..(lane_idx + 1) * 16];
+        for &b in lane.iter().rev() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{:02x}", b);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostSimdSupport {
     pub avx: bool,
@@ -234,9 +358,16 @@ pub enum StartBlockResult {
 }
 
 #[derive(Clone, Debug)]
+enum SimdUndoState {
+    Xmm(Vec<u128>),
+    Ymm(Vec<[u8; 32]>),
+    Zmm { regs: Vec<[u8; 64]>, k: [u64; 8] },
+}
+
+#[derive(Clone, Debug)]
 pub struct MachineSnapshot {
     regs: Vec<(String, u64)>,
-    xmm: Vec<u128>,
+    simd: SimdUndoState,
     mxcsr: u32,
     stack_addr: u64,
     stack_bytes: Vec<u8>,
@@ -258,6 +389,9 @@ pub struct Machine<'a> {
     pub byte_size: usize,
     pub previous_reg_value: HashMap<&'a str, u64>,
     previous_xmm: [u128; 16],
+    previous_ymm: [[u8; 32]; 16],
+    previous_zmm: [[u8; 64]; 32],
+    previous_k: [u64; 8],
     previous_mxcsr: u32,
     pub cpu: (cpu::Arch, cpu::Mode),
     pub sp: i32, // stack pointer
@@ -367,6 +501,9 @@ impl<'a> Machine<'a> {
             byte_size: arch_meta.int_size(),
             previous_reg_value: prev_reg_value,
             previous_xmm: [0; 16],
+            previous_ymm: [[0; 32]; 16],
+            previous_zmm: [[0; 64]; 32],
+            previous_k: [0; 8],
             previous_mxcsr: 0x1f80,
             cpu: arch_meta.cpu(),
 
@@ -382,6 +519,17 @@ impl<'a> Machine<'a> {
         if let Ok((xmm, mxcsr)) = machine.read_xmm_state() {
             machine.previous_xmm = xmm;
             machine.previous_mxcsr = mxcsr;
+        }
+        if machine.supports_ymm()
+            && let Ok((ymm, _)) = machine.read_ymm_state()
+        {
+            machine.previous_ymm = ymm;
+        }
+        if machine.supports_zmm()
+            && let Ok((zmm, k, _)) = machine.read_zmm_state()
+        {
+            machine.previous_zmm = zmm;
+            machine.previous_k = k;
         }
         Ok(machine)
     }
@@ -578,15 +726,31 @@ impl<'a> Machine<'a> {
             Vec::new()
         };
 
-        let (xmm_all, mxcsr) = self.read_xmm_state().unwrap_or(([0; 16], 0x1f80));
-        let xmm = xmm_all[..self.xmm_count()].to_vec();
+        let (simd, mxcsr) = if self.supports_zmm() {
+            let (zmm_all, k, mx) = self
+                .read_zmm_state()
+                .unwrap_or(([[0; 64]; 32], [0; 8], 0x1f80));
+            (
+                SimdUndoState::Zmm {
+                    regs: zmm_all.to_vec(),
+                    k,
+                },
+                mx,
+            )
+        } else if self.supports_ymm() {
+            let (ymm_all, mx) = self.read_ymm_state().unwrap_or(([[0; 32]; 16], 0x1f80));
+            (SimdUndoState::Ymm(ymm_all[..self.xmm_count()].to_vec()), mx)
+        } else {
+            let (xmm_all, mx) = self.read_xmm_state().unwrap_or(([0; 16], 0x1f80));
+            (SimdUndoState::Xmm(xmm_all[..self.xmm_count()].to_vec()), mx)
+        };
 
         if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(MachineSnapshot {
             regs,
-            xmm,
+            simd,
             mxcsr,
             stack_addr,
             stack_bytes,
@@ -605,9 +769,28 @@ impl<'a> Machine<'a> {
             self.reg_write_by_name(&name, val)
                 .map_err(|e| format!("failed to restore {}: {:?}", name, e))?;
         }
-        for (idx, val) in snap.xmm.iter().enumerate() {
-            self.write_xmm(idx, *val)
-                .map_err(|e| format!("failed to restore xmm{}: {:?}", idx, e))?;
+        match snap.simd {
+            SimdUndoState::Xmm(regs) => {
+                for (idx, val) in regs.iter().enumerate() {
+                    self.write_xmm(idx, *val)
+                        .map_err(|e| format!("failed to restore xmm{}: {:?}", idx, e))?;
+                }
+            }
+            SimdUndoState::Ymm(regs) => {
+                for (idx, val) in regs.iter().enumerate() {
+                    self.write_ymm(idx, *val)
+                        .map_err(|e| format!("failed to restore ymm{}: {:?}", idx, e))?;
+                }
+            }
+            SimdUndoState::Zmm { regs, k } => {
+                for (idx, val) in regs.iter().enumerate() {
+                    self.write_zmm(idx, *val)
+                        .map_err(|e| format!("failed to restore zmm{}: {:?}", idx, e))?;
+                }
+                for (idx, val) in k.iter().enumerate() {
+                    let _ = self.write_k(idx, *val);
+                }
+            }
         }
         self.write_mxcsr(snap.mxcsr)
             .map_err(|e| format!("failed to restore mxcsr: {:?}", e))?;
@@ -828,6 +1011,275 @@ impl<'a> Machine<'a> {
         if self.byte_size == 8 { 16 } else { 8 }
     }
 
+    pub fn supports_ymm(&self) -> bool {
+        match self.backend() {
+            Backend::Unicorn => true,
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            Backend::Native => HostSimdSupport::detect().avx,
+        }
+    }
+
+    pub fn supports_zmm(&self) -> bool {
+        match self.backend() {
+            Backend::Unicorn => self.byte_size == 8,
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            Backend::Native => HostSimdSupport::detect().avx512,
+        }
+    }
+
+    pub fn read_ymm_state(&self) -> Result<([[u8; 32]; 16], u32), MachineError> {
+        match &self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let mut regs = [[0u8; 32]; 16];
+                let count = self.xmm_count();
+                for (i, reg) in UNICORN_YMM_REGS.iter().take(count).enumerate() {
+                    let raw = emu.reg_read_long(*reg).map_err(MachineError::Unicorn)?;
+                    let n = raw.len().min(32);
+                    regs[i][..n].copy_from_slice(&raw[..n]);
+                }
+                let mxcsr = emu
+                    .reg_read(RegisterX86::MXCSR)
+                    .map_err(MachineError::Unicorn)? as u32;
+                Ok((regs, mxcsr))
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => Ok(native.read_ymm()),
+        }
+    }
+
+    pub fn write_ymm(&mut self, idx: usize, val: [u8; 32]) -> Result<(), MachineError> {
+        if idx >= self.xmm_count() || !self.supports_ymm() {
+            return Err(MachineError::Unsupported);
+        }
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => emu
+                .reg_write_long(UNICORN_YMM_REGS[idx], &val)
+                .map_err(MachineError::Unicorn),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => {
+                native.write_ymm(idx, val).map_err(MachineError::Native)
+            }
+        }
+    }
+
+    pub fn read_zmm_state(&self) -> Result<ZmmState, MachineError> {
+        match &self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let mut regs = [[0u8; 64]; 32];
+                for (i, reg) in UNICORN_ZMM_REGS.iter().enumerate() {
+                    let raw = emu.reg_read_long(*reg).map_err(MachineError::Unicorn)?;
+                    let n = raw.len().min(64);
+                    regs[i][..n].copy_from_slice(&raw[..n]);
+                }
+                let mxcsr = emu
+                    .reg_read(RegisterX86::MXCSR)
+                    .map_err(MachineError::Unicorn)? as u32;
+                Ok((regs, [0u64; 8], mxcsr))
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => Ok(native.read_zmm()),
+        }
+    }
+
+    pub fn write_zmm(&mut self, idx: usize, val: [u8; 64]) -> Result<(), MachineError> {
+        if idx >= 32 || !self.supports_zmm() {
+            return Err(MachineError::Unsupported);
+        }
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => emu
+                .reg_write_long(UNICORN_ZMM_REGS[idx], &val)
+                .map_err(MachineError::Unicorn),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => {
+                native.write_zmm(idx, val).map_err(MachineError::Native)
+            }
+        }
+    }
+
+    pub fn write_k(&mut self, idx: usize, val: u64) -> Result<(), MachineError> {
+        if idx >= 8 || !self.supports_zmm() {
+            return Err(MachineError::Unsupported);
+        }
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(_) => Err(MachineError::Unsupported),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => {
+                native.write_k(idx, val).map_err(MachineError::Native)
+            }
+        }
+    }
+
+    pub fn capture_ymm(&mut self) -> YmmSnapshot {
+        let count = self.xmm_count();
+        let (vals, mxcsr) = self.read_ymm_state().unwrap_or(([[0; 32]; 16], 0));
+        let mut regs = Vec::with_capacity(count);
+        for i in 0..count {
+            let value = vals[i];
+            let changed = self.previous_ymm[i] != value;
+            regs.push(YmmEntry {
+                name: YMM_NAMES[i],
+                value,
+                changed,
+            });
+        }
+        let mxcsr_changed = self.previous_mxcsr != mxcsr;
+        self.previous_ymm = vals;
+        self.previous_mxcsr = mxcsr;
+        YmmSnapshot {
+            regs,
+            mxcsr,
+            mxcsr_changed,
+        }
+    }
+
+    pub fn print_ymm(&mut self) {
+        if let Some(msg) = self.unsupported_simd_command_message(":ymm") {
+            println!("{}", msg);
+            return;
+        }
+        let snap = self.capture_ymm();
+        println!(
+            "{}",
+            Yellow.paint("----------------- avx / ymm context -----------------")
+        );
+        for entry in &snap.regs {
+            let val_str = format_vec_hex(&entry.value);
+            if entry.changed {
+                println!("{:<5} : {}", entry.name, Blue.paint(val_str));
+            } else {
+                println!("{:<5} : {}", entry.name, val_str);
+            }
+        }
+        let mxcsr_str = format!("0x{:08x}", snap.mxcsr);
+        if snap.mxcsr_changed {
+            print!("mxcsr : {}  ", Blue.paint(mxcsr_str));
+        } else {
+            print!("mxcsr : {}  ", mxcsr_str);
+        }
+        for (name, bit) in [
+            ("ie", 0),
+            ("de", 1),
+            ("ze", 2),
+            ("oe", 3),
+            ("ue", 4),
+            ("pe", 5),
+        ] {
+            let set = (snap.mxcsr >> bit) & 1;
+            if set == 1 {
+                print!("{} ", Blue.paint(format!("{}(1)", name)));
+            } else {
+                print!("{}(0) ", name);
+            }
+        }
+        println!("\n");
+    }
+
+    pub fn capture_zmm(&mut self) -> ZmmSnapshot {
+        let (vals, k_vals, mxcsr) = self.read_zmm_state().unwrap_or(([[0; 64]; 32], [0; 8], 0));
+        let mut regs = Vec::with_capacity(32);
+        for i in 0..32 {
+            let value = vals[i];
+            let changed = self.previous_zmm[i] != value;
+            regs.push(ZmmEntry {
+                name: ZMM_NAMES[i],
+                value,
+                changed,
+            });
+        }
+        let mut k_regs = Vec::with_capacity(8);
+        for i in 0..8 {
+            let value = k_vals[i];
+            let changed = self.previous_k[i] != value;
+            k_regs.push(KMaskEntry {
+                name: K_NAMES[i],
+                value,
+                changed,
+            });
+        }
+        let mxcsr_changed = self.previous_mxcsr != mxcsr;
+        self.previous_zmm = vals;
+        self.previous_k = k_vals;
+        self.previous_mxcsr = mxcsr;
+        ZmmSnapshot {
+            regs,
+            k_regs,
+            mxcsr,
+            mxcsr_changed,
+        }
+    }
+
+    pub fn print_zmm(&mut self) {
+        if let Some(msg) = self.unsupported_simd_command_message(":zmm") {
+            println!("{}", msg);
+            return;
+        }
+        let snap = self.capture_zmm();
+        println!(
+            "{}",
+            Yellow.paint("----------------- avx-512 / zmm context -----------------")
+        );
+        for entry in &snap.regs {
+            let val_str = format_vec_hex(&entry.value);
+            if entry.changed {
+                println!("{:<5} : {}", entry.name, Blue.paint(val_str));
+            } else {
+                println!("{:<5} : {}", entry.name, val_str);
+            }
+        }
+        for k in &snap.k_regs {
+            let val_str = format!("0x{:016x}", k.value);
+            if k.changed {
+                print!("{} : {}  ", k.name, Blue.paint(val_str));
+            } else {
+                print!("{} : {}  ", k.name, val_str);
+            }
+        }
+        println!();
+        let mxcsr_str = format!("0x{:08x}", snap.mxcsr);
+        if snap.mxcsr_changed {
+            print!("mxcsr : {}  ", Blue.paint(mxcsr_str));
+        } else {
+            print!("mxcsr : {}  ", mxcsr_str);
+        }
+        for (name, bit) in [
+            ("ie", 0),
+            ("de", 1),
+            ("ze", 2),
+            ("oe", 3),
+            ("ue", 4),
+            ("pe", 5),
+        ] {
+            let set = (snap.mxcsr >> bit) & 1;
+            if set == 1 {
+                print!("{} ", Blue.paint(format!("{}(1)", name)));
+            } else {
+                print!("{}(0) ", name);
+            }
+        }
+        println!("\n");
+    }
+
     pub fn read_xmm_state(&self) -> Result<([u128; 16], u32), MachineError> {
         match &self.engine {
             ExecutionEngine::Unicorn(emu) => {
@@ -969,31 +1421,65 @@ impl<'a> Machine<'a> {
                 .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
             return Ok(format!("{} = 0x{:032x}", lower, val));
         }
-        if lower.starts_with("ymm") || lower.starts_with("zmm") {
-            let is_zmm = lower.starts_with("zmm");
-            #[cfg(any(
-                all(windows, target_arch = "x86_64"),
-                all(target_os = "linux", target_arch = "x86_64")
-            ))]
-            if self.backend() == Backend::Native {
-                let simd = HostSimdSupport::detect();
-                if is_zmm && !simd.avx512 {
-                    return Err(format!(
-                        "register '{}' requires x86-64-v4 / AVX-512, which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate",
-                        lower
-                    ));
-                }
-                if !is_zmm && !simd.avx {
-                    return Err(format!(
-                        "register '{}' requires x86-64-v3 / AVX, which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate",
-                        lower
-                    ));
-                }
+        if let Some(rest) = lower.strip_prefix("ymm") {
+            if !self.supports_ymm() {
+                return Err(format!(
+                    "register '{}' requires x86-64-v3 / AVX, which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate",
+                    lower
+                ));
             }
-            return Err(format!(
-                "register '{}' inspection/write (CONTEXT_XSTATE / NT_X86_XSTATE) is not implemented yet; only xmm0-xmm15 and mxcsr are currently supported",
-                lower
-            ));
+            let idx: usize = rest
+                .parse()
+                .map_err(|_| format!("unknown ymm register '{}'", name))?;
+            if idx >= self.xmm_count() {
+                return Err(format!(
+                    "register '{}' not available in current architecture",
+                    lower
+                ));
+            }
+            let val = parse_vec_literal::<32>(value_str)?;
+            self.write_ymm(idx, val)
+                .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
+            return Ok(format!("{} = {}", lower, format_vec_hex(&val)));
+        }
+        if let Some(rest) = lower.strip_prefix("zmm") {
+            if !self.supports_zmm() {
+                return Err(format!(
+                    "register '{}' requires x86-64-v4 / AVX-512, which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate",
+                    lower
+                ));
+            }
+            let idx: usize = rest
+                .parse()
+                .map_err(|_| format!("unknown zmm register '{}'", name))?;
+            if idx >= 32 {
+                return Err(format!("unknown zmm register '{}'", name));
+            }
+            let val = parse_vec_literal::<64>(value_str)?;
+            self.write_zmm(idx, val)
+                .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
+            return Ok(format!("{} = {}", lower, format_vec_hex(&val)));
+        }
+        if let Some(rest) = lower.strip_prefix('k')
+            && rest.len() == 1
+            && rest.as_bytes()[0].is_ascii_digit()
+        {
+            if !self.supports_zmm() {
+                return Err(format!(
+                    "register '{}' requires x86-64-v4 / AVX-512, which is not supported by this host CPU/OS in native backend",
+                    lower
+                ));
+            }
+            let idx: usize = rest
+                .parse()
+                .map_err(|_| format!("unknown opmask register '{}'", name))?;
+            if idx >= 8 {
+                return Err(format!("unknown opmask register '{}'", name));
+            }
+            let val = self.resolve_expr_u64(value_str)?;
+            self.write_k(idx, val)
+                .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
+            return Ok(format!("{} = 0x{:016x}", lower, val));
         }
         if lower == "mxcsr" {
             let val = self.resolve_expr_u64(value_str)? as u32;
@@ -1009,40 +1495,38 @@ impl<'a> Machine<'a> {
 
     pub fn unsupported_simd_command_message(&self, cmd: &str) -> Option<String> {
         let lower = cmd.to_ascii_lowercase();
-        if lower != ":ymm" && lower != ":zmm" {
-            return None;
+        if lower == ":ymm" && !self.supports_ymm() {
+            return Some(
+                "':ymm' requires x86-64-v3 / AVX, which is not supported by this host CPU/OS in native backend; use ':xmm' or --backend unicorn"
+                    .to_string(),
+            );
         }
-        let is_zmm = lower == ":zmm";
-        #[cfg(any(
-            all(windows, target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        ))]
-        if self.backend() == Backend::Native {
-            let simd = HostSimdSupport::detect();
-            if is_zmm && !simd.avx512 {
-                return Some(
-                    "':zmm' requires x86-64-v4 / AVX-512, which is not supported by this host CPU/OS in native backend; use ':xmm' or --backend unicorn"
-                        .to_string(),
-                );
-            }
-            if !is_zmm && !simd.avx {
-                return Some(
-                    "':ymm' requires x86-64-v3 / AVX, which is not supported by this host CPU/OS in native backend; use ':xmm' or --backend unicorn"
-                        .to_string(),
-                );
-            }
+        if lower == ":zmm" && !self.supports_zmm() {
+            return Some(
+                "':zmm' requires x86-64-v4 / AVX-512 (x64), which is not supported by this host CPU/OS in native backend; use ':xmm' or --backend unicorn"
+                    .to_string(),
+            );
         }
-        let reg_kind = if is_zmm { "ZMM" } else { "YMM" };
-        Some(format!(
-            "'{}' is not supported yet ({} requires CONTEXT_XSTATE / NT_X86_XSTATE); use ':xmm' for xmm0-xmm15 + mxcsr",
-            lower, reg_kind
-        ))
+        None
     }
 
     pub fn completion_candidates(&self) -> Vec<String> {
         let mut out: Vec<String> = self.register_map.keys().map(|s| (*s).to_string()).collect();
         for name in XMM_NAMES.iter().take(self.xmm_count()) {
             out.push((*name).to_string());
+        }
+        if self.supports_ymm() {
+            for name in YMM_NAMES.iter().take(self.xmm_count()) {
+                out.push((*name).to_string());
+            }
+        }
+        if self.supports_zmm() {
+            for name in ZMM_NAMES {
+                out.push(name.to_string());
+            }
+            for name in K_NAMES {
+                out.push(name.to_string());
+            }
         }
         out.push("mxcsr".to_string());
         for sym in self.statics.symbols() {
@@ -1980,6 +2464,50 @@ impl<'a> Machine<'a> {
     }
 }
 
+fn parse_vec_literal<const N: usize>(token: &str) -> Result<[u8; N], String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Err(format!("empty {}-bit literal", N * 8));
+    }
+    let clean = t.replace('_', "");
+    let lower = clean.to_ascii_lowercase();
+    let hex_str = if let Some(h) = lower.strip_prefix("0x") {
+        h.to_string()
+    } else if let Ok(v) = clean.parse::<u128>() {
+        format!("{:x}", v)
+    } else {
+        return Err(format!(
+            "invalid {}-bit literal '{}' (use 0x... hex)",
+            N * 8,
+            token
+        ));
+    };
+    if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid {}-bit hex value '{}'", N * 8, token));
+    }
+    if hex_str.len() > N * 2 {
+        return Err(format!(
+            "hex value '{}' exceeds {} bits ({} hex digits)",
+            token,
+            N * 8,
+            N * 2
+        ));
+    }
+    let padded = if hex_str.len() % 2 == 1 {
+        format!("0{}", hex_str)
+    } else {
+        hex_str
+    };
+    let raw_be =
+        hex::decode(&padded).map_err(|_| format!("invalid {}-bit hex value '{}'", N * 8, token))?;
+    let mut out = [0u8; N];
+    // Convert big-endian parsed bytes into little-endian fixed array.
+    for (i, &b) in raw_be.iter().rev().enumerate() {
+        out[i] = b;
+    }
+    Ok(out)
+}
+
 fn parse_u128_literal(token: &str) -> Result<u128, String> {
     let t = token.trim();
     if t.is_empty() {
@@ -2824,5 +3352,72 @@ mod tests {
         assert!(check_native_simd_support(&sse_instr, v4).is_ok());
         assert!(check_native_simd_support(&avx_instr, v4).is_ok());
         assert!(check_native_simd_support(&avx512_instr, v4).is_ok());
+    }
+
+    #[test]
+    fn test_unicorn_ymm_zmm_and_undo() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        let _ = m.capture_ymm();
+        let _ = m.capture_zmm();
+        m.push_undo_snapshot();
+
+        let ymm_hex = "0x11112222333344445555666677778888_9999aaaabbbbccccddddeeeeffff0001";
+        m.write_reg_from_str("ymm0", ymm_hex).unwrap();
+        let ymm_snap = m.capture_ymm();
+        assert_eq!(format_vec_hex(&ymm_snap.regs[0].value), ymm_hex);
+        assert!(ymm_snap.regs[0].changed);
+
+        let zmm_hex = "0x0102030405060708090a0b0c0d0e0f10_1112131415161718191a1b1c1d1e1f20_2122232425262728292a2b2c2d2e2f30_3132333435363738393a3b3c3d3e3f40";
+        m.write_reg_from_str("zmm16", zmm_hex).unwrap();
+        let zmm_snap = m.capture_zmm();
+        assert_eq!(format_vec_hex(&zmm_snap.regs[16].value), zmm_hex);
+        assert!(zmm_snap.regs[16].changed);
+
+        m.undo().unwrap();
+        let undone_zmm = m.capture_zmm();
+        assert_eq!(undone_zmm.regs[0].value, [0u8; 64]);
+        assert_eq!(undone_zmm.regs[16].value, [0u8; 64]);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_ymm_avx_and_undo() {
+        if !HostSimdSupport::detect().avx {
+            return;
+        }
+        let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+            .expect("spawn native win64 child");
+
+        let _ = m.capture_ymm();
+        m.push_undo_snapshot();
+        for insn in [
+            "mov rax, 0x1122334455667788",
+            "vmovq xmm0, rax",
+            "vpbroadcastq ymm0, xmm0",
+            "vpaddq ymm0, ymm0, ymm0",
+        ] {
+            let enc = m.asm_verified(insn, m.code_address()).unwrap();
+            m.execute_instruction(enc.bytes).unwrap();
+        }
+
+        let after = m.capture_ymm();
+        assert_eq!(
+            format_vec_hex(&after.regs[0].value),
+            "0x22446688aaccef1022446688aaccef10_22446688aaccef1022446688aaccef10"
+        );
+        assert!(after.regs[0].changed);
+
+        let custom = "0xdeadbeefcafebabe0102030405060708_fedcba98765432101122334455667788";
+        m.write_reg_from_str("ymm1", custom).unwrap();
+        let after_write = m.capture_ymm();
+        assert_eq!(format_vec_hex(&after_write.regs[1].value), custom);
+
+        m.undo().unwrap();
+        let undone = m.capture_ymm();
+        assert_eq!(undone.regs[0].value, [0u8; 32]);
+        assert_eq!(undone.regs[1].value, [0u8; 32]);
     }
 }
