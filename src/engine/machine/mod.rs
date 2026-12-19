@@ -552,6 +552,23 @@ impl<'a> Machine<'a> {
         arch: cpu::Arch,
         mode: cpu::Mode,
     ) -> Result<keystone::Keystone, MachineError> {
+        // Workaround for an upstream Keystone C++ bug: `MCAsmInfo::MCAsmInfo()` leaves
+        // `MCAsmInfo::Radix` uninitialized. After another `Keystone` instance sets radix=16
+        // via `ks_option` and is dropped, the heap allocator can recycle that chunk for a
+        // new `MCAsmInfo`, causing a fresh Intel-mode instance to inherit radix=16.
+        // Probe with `mov eax, 10` (`b8 0a 00 00 00` in decimal vs `b8 10 00 00 00` in hex)
+        // while keeping any poisoned instances alive until a clean one is allocated.
+        let mut poisoned = Vec::new();
+        for _ in 0..64 {
+            let ks = keystone::Keystone::new(arch.into(), mode.into())
+                .map_err(MachineError::Keystone)?;
+            if let Ok(probe) = ks.asm("mov eax, 10".to_string(), 0)
+                && probe.bytes == [0xb8, 0x0a, 0x00, 0x00, 0x00]
+            {
+                return Ok(ks);
+            }
+            poisoned.push(ks);
+        }
         keystone::Keystone::new(arch.into(), mode.into()).map_err(MachineError::Keystone)
     }
 

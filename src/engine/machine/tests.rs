@@ -1000,3 +1000,23 @@ fn test_keystone_friendly_error_and_multi_stmt_mnemonic() {
         .unwrap();
     assert!(multi.warning.is_none());
 }
+
+#[test]
+fn test_intel_radix_immune_to_keystone_heap_reuse() {
+    for _ in 0..20 {
+        {
+            let mut dirty = Machine::new_from_arch("x64").expect("init dirty x64");
+            dirty.set_syntax_by_name("att").expect("switch to att");
+            let _ = dirty.asm_verified("movq $0x10, %rax", 0);
+        }
+        let mut fresh = Machine::new_from_arch("x64").expect("init fresh x64");
+        fresh
+            .configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+        let v = fresh
+            .asm_verified("mov rax, 10", fresh.code_address())
+            .expect("assemble decimal 10 in intel");
+        fresh.execute_instruction(v.bytes).expect("exec");
+        assert_eq!(fresh.reg_read_by_name("rax").unwrap(), 10);
+    }
+}
