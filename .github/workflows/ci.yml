@@ -109,8 +109,15 @@ jobs:
         run: cargo build --release
 
       - name: Smoke test examples (x64 native & x32 unicorn)
+        shell: bash
         run: |
           set -euo pipefail
-          cat examples/hello_world_linux64.asm | ./target/release/asm-cli-rust | grep -q "Hello, Linux!"
-          cat examples/loop_and_func.asm | ./target/release/asm-cli-rust | grep -q "0x0000000000000063"
-          cat examples/x32_unicorn.asm | ./target/release/asm-cli-rust --arch x32 | grep -q "0x0000002b"
+
+          out1=$(./target/release/asm-cli-rust < examples/hello_world_linux64.asm)
+          grep -q "Hello, Linux!" <<< "$out1" || { echo "$out1"; exit 1; }
+
+          out2=$(./target/release/asm-cli-rust < examples/loop_and_func.asm)
+          grep -q "0x0000000000000063" <<< "$out2" || { echo "$out2"; exit 1; }
+
+          out3=$(./target/release/asm-cli-rust --arch x32 < examples/x32_unicorn.asm)
+          grep -q "0x0000002b" <<< "$out3" || { echo "$out3"; exit 1; }
