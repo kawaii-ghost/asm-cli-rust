@@ -15,6 +15,6 @@ lea rdx, [rel msg]
 mov r8d, msg_len
 ; lpNumberOfBytesWritten = NULL (supported since Windows 7), lpOverlapped = NULL
 xor r9d, r9d
-mov qword ptr [rsp+32], NULL
+mov qword [rsp+32], NULL
 call WriteFile
 add rsp, 40

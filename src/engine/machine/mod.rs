@@ -146,6 +146,12 @@ impl<'a> Machine<'a> {
         backend: Backend,
     ) -> Result<Self, MachineError> {
         let assembler = Self::init_keystone(arch, mode)?;
+        assembler
+            .option(
+                keystone::OptionType::SYNTAX,
+                keystone::OptionValue::SYNTAX_NASM,
+            )
+            .map_err(MachineError::Keystone)?;
         let arch_meta = Self::get_arch_meta(arch, mode)?;
 
         let register_map = arch_meta.register_map();
@@ -227,7 +233,7 @@ impl<'a> Machine<'a> {
             arch_name,
             undo_stack: Vec::new(),
             unicorn_init: None,
-            keystone_syntax: None,
+            keystone_syntax: Some("nasm".to_string()),
             last_exec_warning: None,
         };
         if let Ok((xmm, mxcsr)) = machine.read_xmm_state() {

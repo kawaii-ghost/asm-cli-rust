@@ -17,7 +17,7 @@ asm-cli-rust [OPTIONS]
 Options:
 - `-a, --arch <ARCH>`: Target architecture (`x64` default, or `x32`)
 - `-b, --backend <BACKEND>`: Execution backend on Windows/Linux x64 (`native` default for `x64`, `unicorn` default for `x32`)
-- `-s, --syntax <SYNTAX>`: Assembler syntax (`intel` default, `att`, `gas`, `masm`, `nasm`)
+- `-s, --syntax <SYNTAX>`: Assembler syntax (`nasm` default, `intel`, `att`, `gas`, `masm`)
 - `--no-tui`: Disable the interactive TUI and use plain line-by-line stdout output
 - `--initial-sp <ADDR>`: Initial stack pointer for Unicorn backend (`0x01300000` default)
 - `--initial-fp <ADDR>`: Initial frame pointer for Unicorn backend (`0x10000000` default)
@@ -27,7 +27,7 @@ Options:
 
 Examples:
 ```sh
-asm-cli-rust                    # default: x64, native child-process backend, Intel syntax
+asm-cli-rust                    # default: x64, native child-process backend, NASM syntax
 asm-cli-rust --backend unicorn  # x64 with Unicorn emulator
 asm-cli-rust --arch x32         # 32-bit x86 mode (Unicorn)
 asm-cli-rust --syntax att       # AT&T syntax
@@ -52,7 +52,7 @@ section .rdata
     msg_len equ $ - msg - 1
     wmsg dw __utf16__(`Hello\r\n\0`)
 
-sub rsp, 40; mov ecx, -11; call GetStdHandle; mov rcx, rax; lea rdx, [rel msg]; mov r8d, msg_len; xor r9d, r9d; mov qword ptr [rsp+32], NULL; call WriteFile; add rsp, 40
+sub rsp, 40; mov ecx, -11; call GetStdHandle; mov rcx, rax; lea rdx, [rel msg]; mov r8d, msg_len; xor r9d, r9d; mov qword [rsp+32], NULL; call WriteFile; add rsp, 40
 ```
 
 ### Multi-Line Labels, Loops & Functions (Python-Style Strict Indentation)

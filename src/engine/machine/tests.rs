@@ -46,7 +46,8 @@ fn test_unsupported_arch() {
 
 #[test]
 fn test_default_intel_decimal_radix() {
-    let m = Machine::new_from_arch("x64").expect("init x64");
+    let mut m = Machine::new_from_arch("x64").expect("init x64");
+    assert_eq!(m.syntax_name(), "nasm");
     assert_eq!(
         m.asm("mov ecx, -11".to_string(), 0).unwrap().bytes,
         vec![0xb9, 0xf5, 0xff, 0xff, 0xff]
@@ -56,7 +57,7 @@ fn test_default_intel_decimal_radix() {
         vec![0x41, 0xb8, 0x0d, 0x00, 0x00, 0x00]
     );
     assert_eq!(
-        m.asm("mov qword ptr [rsp+32], rax".to_string(), 0)
+        m.asm("mov qword [rsp+32], rax".to_string(), 0)
             .unwrap()
             .bytes,
         vec![0x48, 0x89, 0x44, 0x24, 0x20]
@@ -64,6 +65,18 @@ fn test_default_intel_decimal_radix() {
     assert_eq!(
         m.asm("mov eax, 0x10".to_string(), 0).unwrap().bytes,
         vec![0xb8, 0x10, 0x00, 0x00, 0x00]
+    );
+
+    m.set_syntax_by_name("intel").expect("switch to intel");
+    assert_eq!(
+        m.asm("mov ecx, -11".to_string(), 0).unwrap().bytes,
+        vec![0xb9, 0xf5, 0xff, 0xff, 0xff]
+    );
+    assert_eq!(
+        m.asm("mov qword ptr [rsp+32], rax".to_string(), 0)
+            .unwrap()
+            .bytes,
+        vec![0x48, 0x89, 0x44, 0x24, 0x20]
     );
 }
 
@@ -86,7 +99,7 @@ fn test_native_win_x64_basic_and_teb_and_exports() {
     };
     let encoded = m
         .asm(
-            "mov rcx, 0x30; mov rax, qword ptr gs:[rcx]".to_string(),
+            "mov rcx, 0x30; mov rax, qword gs:[rcx]".to_string(),
             m.code_address(),
         )
         .expect("assemble gs read");
@@ -132,9 +145,9 @@ fn test_native_win_x64_basic_and_teb_and_exports() {
     let qpc_seq = [
         "sub rsp, 0x38",
         "lea rcx, [rsp+0x28]",
-        "mov qword ptr [rcx], 0",
+        "mov qword [rcx], 0",
         "call QueryPerformanceCounter",
-        "mov rdx, qword ptr [rsp+0x28]",
+        "mov rdx, qword [rsp+0x28]",
         "add rsp, 0x38",
     ];
     for insn in qpc_seq {
@@ -150,11 +163,11 @@ fn test_native_win_x64_basic_and_teb_and_exports() {
         "mov ecx, 0xfffffff5", // STD_OUTPUT_HANDLE = -11
         "call GetStdHandle",
         "mov rcx, rax",
-        "mov dword ptr [rsp+0x30], 0x000a4241", // "AB\n\0"
+        "mov dword [rsp+0x30], 0x000a4241", // "AB\n\0"
         "lea rdx, [rsp+0x30]",
         "mov r8d, 3",
         "lea r9, [rsp+0x38]",
-        "mov qword ptr [rsp+0x20], 0",
+        "mov qword [rsp+0x20], 0",
         "call WriteFile",
         "add rsp, 0x48",
     ];
@@ -201,7 +214,7 @@ fn test_native_win_nasm_rodata_bss_utf16_and_readonly_protection() {
     };
 
     m.apply_directive("section .text").unwrap();
-    let cmd = "sub rsp, 40; mov ecx, -11; call GetStdHandle; mov rcx, rax; lea rdx, [rel msg]; mov r8d, msg_len; lea r9, [rel written]; mov qword ptr [rsp+32], NULL; call WriteFile; add rsp, 40";
+    let cmd = "sub rsp, 40; mov ecx, -11; call GetStdHandle; mov rcx, rax; lea rdx, [rel msg]; mov r8d, msg_len; lea r9, [rel written]; mov qword [rsp+32], NULL; call WriteFile; add rsp, 40";
     let encoded = m.asm(cmd.to_string(), m.code_address()).expect("assemble");
     m.execute_instruction(encoded.bytes).expect("execute");
 
@@ -211,7 +224,7 @@ fn test_native_win_nasm_rodata_bss_utf16_and_readonly_protection() {
 
     // Verify .rdata is genuinely PAGE_READONLY (writing triggers ACCESS_VIOLATION 0xc0000005)
     let bad = m
-        .asm("mov byte ptr [rel msg], 0x41".to_string(), m.code_address())
+        .asm("mov byte [rel msg], 0x41".to_string(), m.code_address())
         .expect("assemble ro write");
     let err = m
         .execute_instruction(bad.bytes)
@@ -329,7 +342,7 @@ fn test_native_win_stdin_readfile_and_echo() {
         "lea rdx, [rel buf]",
         "mov r8d, 64",
         "lea r9, [rel nread]",
-        "mov qword ptr [rsp+32], NULL",
+        "mov qword [rsp+32], NULL",
         "call ReadFile",
         "mov r12, rax",
         "mov ecx, -11",
@@ -337,10 +350,10 @@ fn test_native_win_stdin_readfile_and_echo() {
         "mov rcx, rax",
         "lea rdx, [rel buf]",
         "lea rax, [rel nread]",
-        "mov r8d, dword ptr [rax]",
+        "mov r8d, dword [rax]",
         "mov r13d, r8d",
         "lea r9, [rel nwritten]",
-        "mov qword ptr [rsp+32], NULL",
+        "mov qword [rsp+32], NULL",
         "call WriteFile",
         "add rsp, 40",
     ];
@@ -380,7 +393,7 @@ fn test_native_win_async_poll_live_stdin_and_interrupt() {
         "lea rdx, [rel buf]",
         "mov r8d, 64",
         "lea r9, [rel nread]",
-        "mov qword ptr [rsp+32], NULL",
+        "mov qword [rsp+32], NULL",
     ] {
         let enc = m.asm(insn.to_string(), m.code_address()).expect("assemble");
         m.execute_instruction(enc.bytes).expect("exec setup");
@@ -445,18 +458,22 @@ fn test_native_win_async_poll_live_stdin_and_interrupt() {
 
 #[test]
 fn test_asm_verified_rejects_zero_byte_and_decodes_roundtrip() {
-    let m = Machine::new_from_arch("x64").expect("init x64");
+    let mut m = Machine::new_from_arch("x64").expect("init x64");
     let addr = 0x1000;
 
-    let err1 = m.asm_verified("mov qword 32[rsp], 0", addr).unwrap_err();
-    assert!(err1.contains("0 bytes"), "unexpected error: {}", err1);
-
-    let err2 = m.asm_verified("mov qword [rsp+32], 0", addr).unwrap_err();
-    assert!(err2.contains("0 bytes"), "unexpected error: {}", err2);
+    // Default NASM mode forbids `ptr` and accepts `mov qword [rsp+32], 0`.
+    let err_nasm_ptr = m
+        .asm_verified("mov qword ptr [rsp+32], 0", addr)
+        .unwrap_err();
+    assert!(
+        err_nasm_ptr.contains("ptr") || err_nasm_ptr.contains("invalid"),
+        "unexpected error: {}",
+        err_nasm_ptr
+    );
 
     let ok1 = m
-        .asm_verified("mov qword ptr [rsp+32], 0", addr)
-        .expect("valid qword ptr mov");
+        .asm_verified("mov qword [rsp+32], 0", addr)
+        .expect("valid NASM qword mov");
     assert!(!ok1.bytes.is_empty());
     assert!(ok1.disassembly.to_ascii_lowercase().contains("mov"));
     assert!(ok1.warning.is_none());
@@ -465,6 +482,13 @@ fn test_asm_verified_rejects_zero_byte_and_decodes_roundtrip() {
     assert_eq!(ok2.hex, "b9f6ffffff");
     assert!(ok2.disassembly.to_ascii_lowercase().contains("mov ecx"));
     assert!(ok2.warning.is_none());
+
+    // Intel mode rejects missing `ptr` that Keystone silently encodes as 0 bytes.
+    m.set_syntax_by_name("intel").expect("switch to intel");
+    let err1 = m.asm_verified("mov qword 32[rsp], 0", addr).unwrap_err();
+    assert!(err1.contains("0 bytes"), "unexpected error: {}", err1);
+    let err2 = m.asm_verified("mov qword [rsp+32], 0", addr).unwrap_err();
+    assert!(err2.contains("0 bytes"), "unexpected error: {}", err2);
 }
 
 #[test]
@@ -553,11 +577,7 @@ fn test_native_win_undo_and_reset() {
     m.apply_directive("section .text").unwrap();
 
     m.push_undo_snapshot();
-    for insn in [
-        "lea rax, [rel val]",
-        "mov qword ptr [rax], 999",
-        "mov rbx, 55",
-    ] {
+    for insn in ["lea rax, [rel val]", "mov qword [rax], 999", "mov rbx, 55"] {
         let enc = m.asm_verified(insn, m.code_address()).unwrap();
         m.execute_instruction(enc.bytes).unwrap();
     }
@@ -792,18 +812,13 @@ fn test_syntax_switch_roundtrip() {
     m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
         .expect("configure unicorn");
 
-    assert_eq!(m.syntax_name(), "intel");
+    assert_eq!(m.syntax_name(), "nasm");
     m.set_syntax_by_name("att").expect("switch to att");
     assert_eq!(m.syntax_name(), "att");
 
-    let plain_err = m
-        .asm_verified("movq $10, %rax", m.code_address())
-        .unwrap_err();
-    assert!(
-        plain_err.contains("Keystone parsed 10 as 0x10") && plain_err.contains("0x0A"),
-        "unexpected error: {}",
-        plain_err
-    );
+    let att_dec = m.asm_verified("movq $10, %rax", m.code_address()).unwrap();
+    m.execute_instruction(att_dec.bytes).unwrap();
+    assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
 
     let att_enc = m
         .asm_verified("movq $0x2a, %rax", m.code_address())
@@ -811,11 +826,19 @@ fn test_syntax_switch_roundtrip() {
     m.execute_instruction(att_enc.bytes).unwrap();
     assert_eq!(m.reg_read_by_name("rax").unwrap(), 42);
 
-    m.set_syntax_by_name("intel").expect("switch back to intel");
+    m.set_syntax_by_name("intel").expect("switch to intel");
     assert_eq!(m.syntax_name(), "intel");
     let intel_enc = m.asm_verified("mov rax, 10", m.code_address()).unwrap();
     m.execute_instruction(intel_enc.bytes).unwrap();
     assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
+
+    m.set_syntax_by_name("nasm").expect("switch back to nasm");
+    assert_eq!(m.syntax_name(), "nasm");
+    let nasm_enc = m
+        .asm_verified("mov rax, 10; add rax, 5", m.code_address())
+        .unwrap();
+    m.execute_instruction(nasm_enc.bytes).unwrap();
+    assert_eq!(m.reg_read_by_name("rax").unwrap(), 15);
 
     assert!(m.set_syntax_by_name("invalid_syntax").is_err());
 }
@@ -827,18 +850,20 @@ fn test_non_intel_radix_guard() {
         .expect("configure unicorn");
     let addr = m.code_address();
 
+    // End-to-end auto-decimal rewriting across supported non-Intel syntaxes.
     for (syntax, insn) in [
         ("att", "movq $10, %rax"),
         ("gas", "movq $10, %rax"),
         ("nasm", "mov rax, 10"),
     ] {
         m.set_syntax_by_name(syntax).unwrap();
-        let err = m.asm_verified(insn, addr).unwrap_err();
-        assert!(
-            err.contains("Keystone parsed 10 as 0x10") && err.contains("0x0A"),
-            "syntax {} error mismatch: {}",
-            syntax,
-            err
+        let enc = m.asm_verified(insn, addr).unwrap();
+        m.execute_instruction(enc.bytes).unwrap();
+        assert_eq!(
+            m.reg_read_by_name("rax").unwrap(),
+            10,
+            "syntax {} should encode decimal 10",
+            syntax
         );
     }
 
@@ -847,30 +872,64 @@ fn test_non_intel_radix_guard() {
 
     for (syntax, insn) in [("att", "movl $-11, %eax"), ("nasm", "mov eax, -11")] {
         m.set_syntax_by_name(syntax).unwrap();
-        let err = m.asm_verified(insn, addr).unwrap_err();
-        assert!(
-            err.contains("Keystone parsed -11 as -0x11") && err.contains("-0x0B"),
-            "negative syntax {} error mismatch: {}",
-            syntax,
-            err
+        let enc = m.asm_verified(insn, addr).unwrap();
+        m.execute_instruction(enc.bytes).unwrap();
+        assert_eq!(
+            m.reg_read_by_name("rax").unwrap(),
+            (-11i32 as u32) as u64,
+            "syntax {} should encode decimal -11",
+            syntax
         );
     }
 
     m.set_syntax_by_name("nasm").unwrap();
-    let displ_err = m.asm_verified("lea rax, [rsp+16]", addr).unwrap_err();
+    let displ_enc = m.asm_verified("lea rax, [rsp+16]", addr).unwrap();
     assert!(
-        displ_err.contains("Keystone parsed 16 as 0x16") && displ_err.contains("0x10"),
-        "unexpected displacement error: {}",
-        displ_err
+        displ_enc.disassembly.contains("10h"),
+        "expected [rsp+10h] (decimal 16), got: {}",
+        displ_enc.disassembly
     );
 
     let hex_enc = m.asm_verified("mov rax, 0x0a", addr).unwrap();
     m.execute_instruction(hex_enc.bytes).unwrap();
     assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
 
+    // Note: Keystone's AsmLexer ignores `[hH]` suffixes when defaultRadix == 16, so use `0x..`.
     m.asm_verified("shl eax, 1", addr).unwrap();
-    m.asm_verified("mov r10, 0x0a", addr).unwrap();
+    m.asm_verified("mov r10, 10", addr).unwrap();
     m.asm_verified("mov rax, 9", addr).unwrap();
+
+    let multi_enc = m.asm_verified("mov rax, 10; add rax, 20", addr).unwrap();
+    m.execute_instruction(multi_enc.bytes).unwrap();
+    assert_eq!(m.reg_read_by_name("rax").unwrap(), 30);
+
+    // Layer 2 safety net: verify iced-x86 radix trap still catches poisoned hex values directly.
+    let err_pos = super::assemble::check_non_intel_radix_trap("mov rax, 10", &[(0x10, 64)], "nasm")
+        .unwrap_err();
+    assert!(
+        err_pos.contains("Keystone parsed 10 as 0x10") && err_pos.contains("0x0A"),
+        "unexpected error: {}",
+        err_pos
+    );
+    let err_neg = super::assemble::check_non_intel_radix_trap(
+        "mov eax, -11",
+        &[((-0x11i64) as u64, 32)],
+        "nasm",
+    )
+    .unwrap_err();
+    assert!(
+        err_neg.contains("Keystone parsed -11 as -0x11") && err_neg.contains("-0x0B"),
+        "unexpected error: {}",
+        err_neg
+    );
+    let err_displ =
+        super::assemble::check_non_intel_radix_trap("lea rax, [rsp+16]", &[(0x16, 8)], "nasm")
+            .unwrap_err();
+    assert!(
+        err_displ.contains("Keystone parsed 16 as 0x16") && err_displ.contains("0x10"),
+        "unexpected error: {}",
+        err_displ
+    );
 
     m.set_syntax_by_name("intel").unwrap();
     let intel_enc = m.asm_verified("mov rax, 10", addr).unwrap();
@@ -967,7 +1026,7 @@ fn test_unicorn_error_and_pc_warning() {
         .expect("configure unicorn");
 
     let unmapped = m
-        .asm_verified("mov eax, dword ptr [0x70000000]", m.code_address())
+        .asm_verified("mov eax, dword [0x70000000]", m.code_address())
         .unwrap();
     let err = m.execute_instruction(unmapped.bytes).unwrap_err();
     assert!(err.contains("unicorn emulation error"));
@@ -981,7 +1040,7 @@ fn test_unicorn_error_and_pc_warning() {
 fn test_keystone_friendly_error_and_multi_stmt_mnemonic() {
     let m = Machine::new_from_arch("x64").expect("init x64");
     let err_op = m
-        .asm_verified("mov rax, qword ptr [rsp+], 1", m.code_address())
+        .asm_verified("mov rax, qword [rsp+], 1", m.code_address())
         .unwrap_err();
     assert!(err_op.contains("operand") || err_op.contains("brackets"));
 
@@ -1010,6 +1069,7 @@ fn test_intel_radix_immune_to_keystone_heap_reuse() {
             let _ = dirty.asm_verified("movq $0x10, %rax", 0);
         }
         let mut fresh = Machine::new_from_arch("x64").expect("init fresh x64");
+        fresh.set_syntax_by_name("intel").expect("switch to intel");
         fresh
             .configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
             .expect("configure unicorn");
@@ -1073,7 +1133,7 @@ fn test_native_win_named_cpu_exceptions() {
         .expect("spawn native win64 child");
 
     let av_enc = m
-        .asm_verified("mov rax, qword ptr [0]", m.code_address())
+        .asm_verified("mov rax, qword [0]", m.code_address())
         .expect("assemble null deref");
     let av_err = m.execute_instruction(av_enc.bytes).unwrap_err();
     assert!(

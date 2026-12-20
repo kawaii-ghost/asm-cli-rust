@@ -151,8 +151,9 @@ impl<'a> Machine<'a> {
         if let Some((sp, fp, begin, size, prot)) = self.unicorn_init {
             fresh.configure_unicorn(sp, fp, begin, size, prot)?;
         }
-        if let Some(ref name) = self.keystone_syntax {
-            fresh.set_syntax_by_name(name)?;
+        let cur_syntax = self.syntax_name().to_string();
+        if cur_syntax != fresh.syntax_name() {
+            fresh.set_syntax_by_name(&cur_syntax)?;
         }
         *self = fresh;
         Ok(())

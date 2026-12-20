@@ -748,7 +748,7 @@ fn main() {
         }
     };
 
-    let syntax = args.syntax.unwrap_or(AssemblerSyntax::INTEL);
+    let syntax = args.syntax.unwrap_or(AssemblerSyntax::NASM);
 
     let mut m: Machine = match get_machine(&arch_name, backend) {
         Ok(machine) => machine,
@@ -774,16 +774,15 @@ fn main() {
         .expect("failed to configure unicorn");
     }
 
-    // Workaround for upstream Keystone bug (`ks.cpp` calls `MAI->setRadix(16)` at the start
-    // of `ks_option`). `ks_open` already defaults to Intel syntax with decimal (radix 10),
-    // so skip calling `option(SYNTAX, INTEL)` to preserve decimal bare integers (`-11`, `32`).
-    if syntax != AssemblerSyntax::INTEL {
+    // `Machine` defaults to NASM syntax (with automatic decimal-to-hex literal rewriting
+    // to counter Keystone's `ks_option` radix-16 quirk). Only switch if another syntax was requested.
+    if syntax != AssemblerSyntax::NASM {
         let syntax_name = match syntax {
-            AssemblerSyntax::INTEL => unreachable!(),
+            AssemblerSyntax::INTEL => "intel",
             AssemblerSyntax::ATT => "att",
             AssemblerSyntax::GAS => "gas",
             AssemblerSyntax::MASM => "masm",
-            AssemblerSyntax::NASM => "nasm",
+            AssemblerSyntax::NASM => unreachable!(),
         };
         m.set_syntax_by_name(syntax_name)
             .expect("failed to change assembler syntax");

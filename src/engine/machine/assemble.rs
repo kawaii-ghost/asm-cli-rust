@@ -26,6 +26,16 @@ impl<'a> Machine<'a> {
             ExecutionEngine::Native(native) => native.resolve_symbols(&resolved_statics),
             ExecutionEngine::Unicorn(_) => resolved_statics,
         };
+        let input = if let Some(ref syntax) = self.keystone_syntax {
+            let dec_fixed = rewrite_plain_decimals_to_hex(&input, syntax);
+            if syntax == "nasm" {
+                replace_nasm_semicolons(&dec_fixed)
+            } else {
+                dec_fixed
+            }
+        } else {
+            input
+        };
 
         self.assembler.asm(input, address)
     }
@@ -45,10 +55,14 @@ impl<'a> Machine<'a> {
 
         if encoded.bytes.is_empty() {
             if has_instruction_content(src) {
-                return Err(
-                    "assembler produced 0 bytes for non-empty instruction (check syntax, e.g. Intel requires 'qword ptr [rsp+32]')"
-                        .to_string(),
-                );
+                let hint = match self.syntax_name() {
+                    "nasm" => "check syntax, e.g. NASM uses 'qword [rsp+32]' without 'ptr'",
+                    "intel" => "check syntax, e.g. Intel requires 'qword ptr [rsp+32]'",
+                    _ => "check syntax for the current assembler mode",
+                };
+                return Err(format!(
+                    "assembler produced 0 bytes for non-empty instruction ({hint})"
+                ));
             }
             return Ok(VerifiedAsm {
                 bytes: Vec::new(),
@@ -131,13 +145,13 @@ impl<'a> Machine<'a> {
 
 fn format_keystone_error(err: keystone::Error, syntax: &str) -> String {
     let hint = match err {
-        Error::ASM_INVALIDOPERAND => {
-            if syntax == "intel" {
+        Error::ASM_INVALIDOPERAND => match syntax {
+            "nasm" => "invalid operand (NASM syntax forbids 'ptr', e.g. use 'qword [rsp+32]')",
+            "intel" => {
                 "invalid operand (Intel syntax requires explicit memory size, e.g. 'qword ptr [rsp+32]')"
-            } else {
-                "invalid operand for instruction or current mode"
             }
-        }
+            _ => "invalid operand for instruction or current mode",
+        },
         Error::ASM_MNEMONICFAIL => "unknown or invalid instruction mnemonic for current mode",
         Error::ASM_SYMBOL_MISSING => {
             "undefined symbol or label (define static data or label first)"
@@ -310,7 +324,120 @@ fn collect_decoded_operand_values(instr: &iced_x86::Instruction, out: &mut Vec<(
     }
 }
 
-fn check_non_intel_radix_trap(
+/// Rewrite plain decimal literals (`>= 2` digits) to `0x...` hex before calling Keystone
+/// in non-Intel syntaxes, working around Keystone's `ks_option` `MAI->setRadix(16)` bug.
+fn rewrite_plain_decimals_to_hex(src: &str, syntax: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if (syntax == "att" || syntax == "gas") && b == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let prev_invalid = start > 0 && {
+                let p = bytes[start - 1];
+                p.is_ascii_alphanumeric() || matches!(p, b'_' | b'.' | b'%')
+            };
+            let next_is_dot = i < bytes.len() && bytes[i] == b'.';
+            let token = &src[start..i];
+            if !prev_invalid
+                && !next_is_dot
+                && token.len() >= 2
+                && token.bytes().all(|c| c.is_ascii_digit())
+                && let Ok(val) = token.parse::<u64>()
+            {
+                out.push_str(&format!("0x{:x}", val));
+            } else {
+                out.push_str(token);
+            }
+            continue;
+        }
+        let ch_len = src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&src[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Convert inline `;` statement separators to `\n` for Keystone NASM mode, where
+/// `ks.cpp` sets `MAI->setCommentString(";")` and would otherwise drop trailing statements.
+/// Full-line `;` comments are preserved verbatim.
+fn replace_nasm_semicolons(src: &str) -> String {
+    let mut lines_out = Vec::new();
+    for line in src.split('\n') {
+        if line.trim_start().starts_with(';') {
+            lines_out.push(line.to_string());
+            continue;
+        }
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        let mut in_quote: Option<char> = None;
+        while let Some(ch) = chars.next() {
+            if let Some(q) = in_quote {
+                out.push(ch);
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else if ch == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            if matches!(ch, '"' | '\'' | '`') {
+                in_quote = Some(ch);
+                out.push(ch);
+            } else if ch == ';' {
+                out.push('\n');
+            } else {
+                out.push(ch);
+            }
+        }
+        lines_out.push(out);
+    }
+    lines_out.join("\n")
+}
+
+pub(super) fn check_non_intel_radix_trap(
     src: &str,
     decoded_vals: &[(u64, u32)],
     syntax: &str,
