@@ -414,6 +414,29 @@ impl<'a> Machine<'a> {
         }
     }
 
+    pub fn trace_enabled(&self) -> bool {
+        match &self.engine {
+            ExecutionEngine::Unicorn(_) => false,
+            ExecutionEngine::Native(native) => native.trace_enabled(),
+        }
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(_) => {
+                Err("API/syscall tracing is only supported on the native backend".to_string())
+            }
+            ExecutionEngine::Native(native) => native.set_trace_enabled(enabled),
+        }
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(_) => Vec::new(),
+            ExecutionEngine::Native(native) => native.drain_traces(),
+        }
+    }
+
     pub fn write_child_stdin(&self, data: &[u8]) -> Result<usize, MachineError> {
         match &self.engine {
             ExecutionEngine::Unicorn(_) => Err(MachineError::Unsupported),

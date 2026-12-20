@@ -336,6 +336,7 @@ impl TuiApp {
             let style = match entry.kind {
                 LogKind::Command => default_style.add_modifier(Modifier::BOLD),
                 LogKind::Info => dim_style,
+                LogKind::Trace => Style::default().fg(Color::Cyan),
                 LogKind::Error => err_style,
             };
             for chunk in wrap_text(&entry.text, log_inner_width) {

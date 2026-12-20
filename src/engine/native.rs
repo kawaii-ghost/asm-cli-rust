@@ -129,6 +129,18 @@ impl NativeEngine {
         self.inner.drain_output()
     }
 
+    pub fn trace_enabled(&self) -> bool {
+        self.inner.trace_enabled()
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.inner.set_trace_enabled(enabled)
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
+        self.inner.drain_traces()
+    }
+
     pub fn write_stdin(&self, data: &[u8]) -> Result<usize, String> {
         self.inner.write_stdin(data)
     }
@@ -266,6 +278,18 @@ impl NativeEngine {
 
     pub fn drain_output(&mut self) -> Vec<u8> {
         self.inner.drain_output()
+    }
+
+    pub fn trace_enabled(&self) -> bool {
+        self.inner.trace_enabled()
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.inner.set_trace_enabled(enabled)
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
+        self.inner.drain_traces()
     }
 
     pub fn write_stdin(&self, data: &[u8]) -> Result<usize, String> {
@@ -408,6 +432,18 @@ impl NativeEngine {
     }
 
     pub fn drain_output(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    pub fn trace_enabled(&self) -> bool {
+        false
+    }
+
+    pub fn set_trace_enabled(&mut self, _enabled: bool) -> Result<(), String> {
+        Err("native backend is not supported on this platform".to_string())
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
         Vec::new()
     }
 

@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::trace::{LinuxSyscallEntry, MAX_TRACES_PER_EXEC, is_linux_syscall_noreturn};
+
 const TEXT_SECTION_SIZE: usize = 0x10000; // 64 KiB persistent .text + scratch slot
 const STATIC_SECTION_SIZE: usize = 0x10000;
 const RODATA_OFFSET: usize = 0x20000;
@@ -154,6 +156,7 @@ struct ExecCompletion {
     xstate: Vec<u8>,
     simd: SimdState,
     exited: Option<i32>,
+    traces: Vec<String>,
 }
 
 enum TracerCmd {
@@ -175,6 +178,7 @@ enum TracerCmd {
         entry_rip: u64,
         expected_bp: u64,
         regs: Box<libc::user_regs_struct>,
+        trace_enabled: bool,
         sync_done: Option<mpsc::Sender<ExecCompletion>>,
     },
     Shutdown,
@@ -287,6 +291,8 @@ pub struct NativeUnix64 {
     last_xstate: Vec<u8>,
     last_simd: SimdState,
     exited: Option<i32>,
+    trace_enabled: bool,
+    pending_traces: Vec<String>,
 }
 
 impl NativeUnix64 {
@@ -396,6 +402,8 @@ impl NativeUnix64 {
             last_xstate: init.initial_xstate,
             last_simd: init.initial_simd,
             exited: None,
+            trace_enabled: true,
+            pending_traces: Vec::new(),
         };
 
         epoll_add(
@@ -488,8 +496,8 @@ impl NativeUnix64 {
                             .lock()
                             .ok()
                             .and_then(|mut guard| guard.take());
-                        if let Some(comp) = comp {
-                            self.apply_completion_state(&comp);
+                        if let Some(mut comp) = comp {
+                            self.apply_completion_state(&mut comp);
                             if out_event.is_none() {
                                 out_event = Some(EpollEvent::ExecDone(comp.result));
                             } else {
@@ -567,6 +575,19 @@ impl NativeUnix64 {
 
     pub fn fs_base(&self) -> u64 {
         self.last_regs.fs_base
+    }
+
+    pub fn trace_enabled(&self) -> bool {
+        self.trace_enabled
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.trace_enabled = enabled;
+        Ok(())
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_traces)
     }
 
     fn drain_stdout_fd(&self) -> Vec<u8> {
@@ -689,6 +710,7 @@ impl NativeUnix64 {
             entry_rip,
             expected_bp,
             regs: Box::new(self.last_regs),
+            trace_enabled: self.trace_enabled,
             sync_done: None,
         })
         .map_err(|_| "tracer thread channel closed".to_string())?;
@@ -791,19 +813,20 @@ impl NativeUnix64 {
             entry_rip,
             expected_bp,
             regs: Box::new(self.last_regs),
+            trace_enabled: self.trace_enabled,
             sync_done: Some(done_tx),
         })
         .map_err(|_| "tracer thread channel closed".to_string())?;
 
         match done_rx.recv_timeout(EXEC_TIMEOUT) {
-            Ok(comp) => {
-                self.apply_completion_state(&comp);
+            Ok(mut comp) => {
+                self.apply_completion_state(&mut comp);
                 comp.result
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.request_interrupt();
-                if let Ok(comp) = done_rx.recv_timeout(Duration::from_secs(2)) {
-                    self.apply_completion_state(&comp);
+                if let Ok(mut comp) = done_rx.recv_timeout(Duration::from_secs(2)) {
+                    self.apply_completion_state(&mut comp);
                 }
                 Err("execution timed out (10s)".to_string())
             }
@@ -813,7 +836,7 @@ impl NativeUnix64 {
         }
     }
 
-    fn apply_completion_state(&mut self, comp: &ExecCompletion) {
+    fn apply_completion_state(&mut self, comp: &mut ExecCompletion) {
         self.last_regs = comp.regs;
         self.last_fpregs = comp.fpregs;
         self.last_xstate = comp.xstate.clone();
@@ -821,6 +844,7 @@ impl NativeUnix64 {
         if comp.exited.is_some() {
             self.exited = comp.exited;
         }
+        self.pending_traces.extend(std::mem::take(&mut comp.traces));
     }
 
     pub fn reg_read(&self, reg_name: &str) -> Result<u64, String> {
@@ -1051,6 +1075,72 @@ fn epoll_del(epoll_fd: c_int, fd: c_int) {
     // SAFETY: `epoll_fd` and `fd` are open fds; `EPOLL_CTL_DEL` ignores the event pointer on Linux >= 2.6.9.
     unsafe {
         let _ = libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, null_mut());
+    }
+}
+
+fn read_remote_mem_partial(
+    child_pid: libc::pid_t,
+    address: u64,
+    max_size: usize,
+) -> Option<Vec<u8>> {
+    if address == 0 || max_size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; max_size];
+    let local_iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: max_size,
+    };
+    let remote_iov = libc::iovec {
+        iov_base: address as usize as *mut c_void,
+        iov_len: max_size,
+    };
+    // SAFETY: `local_iov` points to `buf` which has `max_size` writable bytes; `remote_iov` is validated by the kernel in `child_pid`'s address space.
+    let n = unsafe { libc::process_vm_readv(child_pid, &local_iov, 1, &remote_iov, 1, 0) };
+    if n <= 0 {
+        None
+    } else {
+        buf.truncate(n as usize);
+        Some(buf)
+    }
+}
+
+fn ptrace_get_gpr_regs(child_pid: libc::pid_t) -> Result<libc::user_regs_struct, String> {
+    // SAFETY: `libc::user_regs_struct` is a C POD struct where all-zero bits are valid.
+    let mut regs: libc::user_regs_struct = unsafe { zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: (&raw mut regs).cast(),
+        iov_len: size_of::<libc::user_regs_struct>(),
+    };
+    // SAFETY: `child_pid` is ptrace-stopped by this tracer thread, and `iov` points to `regs` with its exact byte size.
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            child_pid,
+            NT_PRSTATUS as *mut c_void,
+            (&raw mut iov).cast::<c_void>(),
+        )
+    };
+    if rc < 0 {
+        return Err(format!(
+            "PTRACE_GETREGSET failed: {}",
+            IoError::last_os_error()
+        ));
+    }
+    Ok(regs)
+}
+
+fn push_trace(traces: &mut Vec<String>, truncated: &mut usize, line: String) {
+    if traces.len() < MAX_TRACES_PER_EXEC {
+        traces.push(line);
+    } else {
+        *truncated += 1;
+    }
+}
+
+fn finalize_traces(traces: &mut Vec<String>, truncated: usize) {
+    if truncated > 0 {
+        traces.push(format!("... (+{} syscalls truncated)", truncated));
     }
 }
 
@@ -1570,6 +1660,32 @@ fn spawn_child_in_tracer(exe_cstr: &CString, layout: &XStateLayout) -> Result<Sp
         ));
     }
 
+    // Set PTRACE_O_TRACESYSGOOD so PTRACE_SYSCALL stops report `SIGTRAP | 0x80`,
+    // cleanly distinguishing syscall entry/exit from `int3` (`SIGTRAP`).
+    // SAFETY: `child_pid` is ptrace-stopped by this tracer thread and `PTRACE_O_TRACESYSGOOD` is a valid ptrace option flag.
+    let opt_rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETOPTIONS,
+            child_pid,
+            null_mut::<c_void>(),
+            (libc::PTRACE_O_TRACESYSGOOD as usize) as *mut c_void,
+        )
+    };
+    if opt_rc < 0 {
+        // SAFETY: Cleanup on `PTRACE_SETOPTIONS` failure: close open fds and terminate/reap `child_pid`.
+        unsafe {
+            libc::close(out_read_fd);
+            libc::close(in_write_fd);
+            libc::kill(child_pid, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(child_pid, &mut st, 0);
+        }
+        return Err(format!(
+            "PTRACE_SETOPTIONS(TRACESYSGOOD) failed: {}",
+            IoError::last_os_error()
+        ));
+    }
+
     let (mut initial_regs, initial_fpregs, initial_xstate, initial_simd) =
         ptrace_get_all_regs(child_pid, layout)?;
     initial_regs.rax = 0;
@@ -1676,6 +1792,7 @@ fn tracer_thread_main(
                 entry_rip,
                 expected_bp,
                 mut regs,
+                trace_enabled,
                 sync_done,
             } => {
                 regs.rip = entry_rip;
@@ -1688,15 +1805,21 @@ fn tracer_thread_main(
                         xstate: last_xstate.clone(),
                         simd: last_simd.clone(),
                         exited: None,
+                        traces: Vec::new(),
                     };
                     deliver_completion(comp, sync_done, &shared_completion, &exec_eventfd);
                     continue;
                 }
 
+                let cont_req = if trace_enabled {
+                    libc::PTRACE_SYSCALL
+                } else {
+                    libc::PTRACE_CONT
+                };
                 // SAFETY: `child_pid` is ptrace-stopped by this tracer thread; null addr/data resumes without delivering a signal.
                 if unsafe {
                     libc::ptrace(
-                        libc::PTRACE_CONT,
+                        cont_req,
                         child_pid,
                         null_mut::<c_void>(),
                         null_mut::<c_void>(),
@@ -1704,118 +1827,248 @@ fn tracer_thread_main(
                 } < 0
                 {
                     let comp = ExecCompletion {
-                        result: Err(format!("PTRACE_CONT failed: {}", IoError::last_os_error())),
+                        result: Err(format!(
+                            "ptrace({}) failed: {}",
+                            if trace_enabled {
+                                "PTRACE_SYSCALL"
+                            } else {
+                                "PTRACE_CONT"
+                            },
+                            IoError::last_os_error()
+                        )),
                         regs: *regs,
                         fpregs: last_fpregs,
                         xstate: last_xstate.clone(),
                         simd: last_simd.clone(),
                         exited: None,
+                        traces: Vec::new(),
                     };
                     deliver_completion(comp, sync_done, &shared_completion, &exec_eventfd);
                     continue;
                 }
 
-                let mut status: c_int = 0;
-                let waited = loop {
-                    // SAFETY: `child_pid` is our traced child process and `&mut status` is a valid writable `c_int`.
-                    let w = unsafe { libc::waitpid(child_pid, &mut status, 0) };
-                    if w < 0 && IoError::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                        continue;
-                    }
-                    break w;
-                };
+                let mut in_syscall: Option<LinuxSyscallEntry> = None;
+                let mut traces: Vec<String> = Vec::new();
+                let mut truncated_traces: usize = 0;
 
-                let comp = if waited < 0 {
-                    ExecCompletion {
-                        result: Err(format!("waitpid failed: {}", IoError::last_os_error())),
-                        regs: *regs,
-                        fpregs: last_fpregs,
-                        xstate: last_xstate.clone(),
-                        simd: last_simd.clone(),
-                        exited: None,
-                    }
-                } else if libc::WIFSTOPPED(status) {
-                    let sig = libc::WSTOPSIG(status);
-                    let was_interrupted = interrupt_flag.swap(false, Ordering::AcqRel);
-                    match ptrace_get_all_regs(child_pid, &layout) {
-                        Ok((mut fresh_regs, fresh_fpregs, fresh_xstate, fresh_simd)) => {
-                            let res = if was_interrupted {
-                                Err("execution interrupted".to_string())
-                            } else if sig == libc::SIGTRAP {
-                                if fresh_regs.rip == expected_bp + 1 {
-                                    fresh_regs.rip = expected_bp;
-                                }
-                                Ok(())
-                            } else if sig == libc::SIGILL {
-                                Err(format!(
-                                    "illegal instruction (SIGILL / #UD) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
-                                    fresh_regs.rip
-                                ))
-                            } else {
-                                Err(format!(
-                                    "signal {} at 0x{:016x}",
-                                    format_unix_signal(sig),
-                                    fresh_regs.rip
-                                ))
-                            };
-                            last_regs = fresh_regs;
-                            last_fpregs = fresh_fpregs;
-                            last_xstate = fresh_xstate.clone();
-                            last_simd = fresh_simd.clone();
-                            ExecCompletion {
-                                result: res,
-                                regs: fresh_regs,
-                                fpregs: fresh_fpregs,
-                                xstate: fresh_xstate,
-                                simd: fresh_simd,
-                                exited: None,
-                            }
+                let comp = loop {
+                    let mut status: c_int = 0;
+                    let waited = loop {
+                        // SAFETY: `child_pid` is our traced child process and `&mut status` is a valid writable `c_int`.
+                        let w = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+                        if w < 0 && IoError::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
                         }
-                        Err(err) => ExecCompletion {
-                            result: Err(err),
+                        break w;
+                    };
+
+                    if waited < 0 {
+                        if let Some(pending) = in_syscall.take() {
+                            push_trace(
+                                &mut traces,
+                                &mut truncated_traces,
+                                pending.format_entry_only(),
+                            );
+                        }
+                        finalize_traces(&mut traces, truncated_traces);
+                        break ExecCompletion {
+                            result: Err(format!("waitpid failed: {}", IoError::last_os_error())),
+                            regs: *regs,
+                            fpregs: last_fpregs,
+                            xstate: last_xstate.clone(),
+                            simd: last_simd.clone(),
+                            exited: None,
+                            traces,
+                        };
+                    } else if libc::WIFSTOPPED(status) {
+                        let sig = libc::WSTOPSIG(status);
+                        let was_interrupted = interrupt_flag.swap(false, Ordering::AcqRel);
+
+                        if trace_enabled && !was_interrupted && sig == (libc::SIGTRAP | 0x80) {
+                            if let Ok(sc_regs) = ptrace_get_gpr_regs(child_pid) {
+                                if let Some(pending) = in_syscall.take() {
+                                    let line = pending
+                                        .format_with_return(sc_regs.rax as i64, |addr, len| {
+                                            read_remote_mem_partial(child_pid, addr, len)
+                                        });
+                                    push_trace(&mut traces, &mut truncated_traces, line);
+                                } else {
+                                    let args = [
+                                        sc_regs.rdi,
+                                        sc_regs.rsi,
+                                        sc_regs.rdx,
+                                        sc_regs.r10,
+                                        sc_regs.r8,
+                                        sc_regs.r9,
+                                    ];
+                                    let entry = LinuxSyscallEntry::capture(
+                                        sc_regs.orig_rax,
+                                        args,
+                                        |addr, len| read_remote_mem_partial(child_pid, addr, len),
+                                    );
+                                    if is_linux_syscall_noreturn(sc_regs.orig_rax) {
+                                        push_trace(
+                                            &mut traces,
+                                            &mut truncated_traces,
+                                            entry.format_entry_only(),
+                                        );
+                                    } else {
+                                        in_syscall = Some(entry);
+                                    }
+                                }
+                            }
+                            // SAFETY: `child_pid` is at a syscall stop; resume with `PTRACE_SYSCALL` to catch exit or next stop.
+                            if unsafe {
+                                libc::ptrace(
+                                    libc::PTRACE_SYSCALL,
+                                    child_pid,
+                                    null_mut::<c_void>(),
+                                    null_mut::<c_void>(),
+                                )
+                            } < 0
+                            {
+                                if let Some(pending) = in_syscall.take() {
+                                    push_trace(
+                                        &mut traces,
+                                        &mut truncated_traces,
+                                        pending.format_entry_only(),
+                                    );
+                                }
+                                finalize_traces(&mut traces, truncated_traces);
+                                break ExecCompletion {
+                                    result: Err(format!(
+                                        "PTRACE_SYSCALL failed: {}",
+                                        IoError::last_os_error()
+                                    )),
+                                    regs: last_regs,
+                                    fpregs: last_fpregs,
+                                    xstate: last_xstate.clone(),
+                                    simd: last_simd.clone(),
+                                    exited: None,
+                                    traces,
+                                };
+                            }
+                            continue;
+                        }
+
+                        if let Some(pending) = in_syscall.take() {
+                            push_trace(
+                                &mut traces,
+                                &mut truncated_traces,
+                                pending.format_entry_only(),
+                            );
+                        }
+                        finalize_traces(&mut traces, truncated_traces);
+
+                        break match ptrace_get_all_regs(child_pid, &layout) {
+                            Ok((mut fresh_regs, fresh_fpregs, fresh_xstate, fresh_simd)) => {
+                                let res = if was_interrupted {
+                                    Err("execution interrupted".to_string())
+                                } else if sig == libc::SIGTRAP {
+                                    if fresh_regs.rip == expected_bp + 1 {
+                                        fresh_regs.rip = expected_bp;
+                                    }
+                                    Ok(())
+                                } else if sig == libc::SIGILL {
+                                    Err(format!(
+                                        "illegal instruction (SIGILL / #UD) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
+                                        fresh_regs.rip
+                                    ))
+                                } else {
+                                    Err(format!(
+                                        "signal {} at 0x{:016x}",
+                                        format_unix_signal(sig),
+                                        fresh_regs.rip
+                                    ))
+                                };
+                                last_regs = fresh_regs;
+                                last_fpregs = fresh_fpregs;
+                                last_xstate = fresh_xstate.clone();
+                                last_simd = fresh_simd.clone();
+                                ExecCompletion {
+                                    result: res,
+                                    regs: fresh_regs,
+                                    fpregs: fresh_fpregs,
+                                    xstate: fresh_xstate,
+                                    simd: fresh_simd,
+                                    exited: None,
+                                    traces,
+                                }
+                            }
+                            Err(err) => ExecCompletion {
+                                result: Err(err),
+                                regs: last_regs,
+                                fpregs: last_fpregs,
+                                xstate: last_xstate.clone(),
+                                simd: last_simd.clone(),
+                                exited: None,
+                                traces,
+                            },
+                        };
+                    } else if libc::WIFEXITED(status) {
+                        let code = libc::WEXITSTATUS(status);
+                        child_exited = true;
+                        if let Some(pending) = in_syscall.take() {
+                            push_trace(
+                                &mut traces,
+                                &mut truncated_traces,
+                                pending.format_entry_only(),
+                            );
+                        }
+                        finalize_traces(&mut traces, truncated_traces);
+                        break ExecCompletion {
+                            result: Err(format!(
+                                "child process exited with code {} (type ':reset' to restart)",
+                                code
+                            )),
+                            regs: last_regs,
+                            fpregs: last_fpregs,
+                            xstate: last_xstate.clone(),
+                            simd: last_simd.clone(),
+                            exited: Some(code),
+                            traces,
+                        };
+                    } else if libc::WIFSIGNALED(status) {
+                        let sig = libc::WTERMSIG(status);
+                        child_exited = true;
+                        if let Some(pending) = in_syscall.take() {
+                            push_trace(
+                                &mut traces,
+                                &mut truncated_traces,
+                                pending.format_entry_only(),
+                            );
+                        }
+                        finalize_traces(&mut traces, truncated_traces);
+                        break ExecCompletion {
+                            result: Err(format!(
+                                "child process terminated by signal {} (type ':reset' to restart)",
+                                format_unix_signal(sig)
+                            )),
+                            regs: last_regs,
+                            fpregs: last_fpregs,
+                            xstate: last_xstate.clone(),
+                            simd: last_simd.clone(),
+                            exited: Some(128 + sig),
+                            traces,
+                        };
+                    } else {
+                        if let Some(pending) = in_syscall.take() {
+                            push_trace(
+                                &mut traces,
+                                &mut truncated_traces,
+                                pending.format_entry_only(),
+                            );
+                        }
+                        finalize_traces(&mut traces, truncated_traces);
+                        break ExecCompletion {
+                            result: Err(format!("unexpected waitpid status 0x{:x}", status)),
                             regs: last_regs,
                             fpregs: last_fpregs,
                             xstate: last_xstate.clone(),
                             simd: last_simd.clone(),
                             exited: None,
-                        },
-                    }
-                } else if libc::WIFEXITED(status) {
-                    let code = libc::WEXITSTATUS(status);
-                    child_exited = true;
-                    ExecCompletion {
-                        result: Err(format!(
-                            "child process exited with code {} (type ':reset' to restart)",
-                            code
-                        )),
-                        regs: last_regs,
-                        fpregs: last_fpregs,
-                        xstate: last_xstate.clone(),
-                        simd: last_simd.clone(),
-                        exited: Some(code),
-                    }
-                } else if libc::WIFSIGNALED(status) {
-                    let sig = libc::WTERMSIG(status);
-                    child_exited = true;
-                    ExecCompletion {
-                        result: Err(format!(
-                            "child process terminated by signal {} (type ':reset' to restart)",
-                            format_unix_signal(sig)
-                        )),
-                        regs: last_regs,
-                        fpregs: last_fpregs,
-                        xstate: last_xstate.clone(),
-                        simd: last_simd.clone(),
-                        exited: Some(128 + sig),
-                    }
-                } else {
-                    ExecCompletion {
-                        result: Err(format!("unexpected waitpid status 0x{:x}", status)),
-                        regs: last_regs,
-                        fpregs: last_fpregs,
-                        xstate: last_xstate.clone(),
-                        simd: last_simd.clone(),
-                        exited: None,
+                            traces,
+                        };
                     }
                 };
 

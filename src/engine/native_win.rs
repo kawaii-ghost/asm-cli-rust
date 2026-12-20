@@ -49,6 +49,8 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOW, Sleep, TerminateProcess,
 };
 
+use super::trace::{MAX_TRACES_PER_EXEC, Win32CallEntry, is_win32_noreturn};
+
 const PAGE_SIZE: usize = 0x1000;
 const TEXT_SECTION_SIZE: usize = 0x10000; // 64 KiB persistent .text + scratch slot
 const IAT_OFFSET: usize = TEXT_SECTION_SIZE; // +0x10000 (4 KiB RO)
@@ -59,7 +61,7 @@ const DATA_OFFSET: usize = 0x30000;
 const BSS_OFFSET: usize = 0x40000;
 const ARENA_SIZE: usize = BSS_OFFSET + STATIC_SECTION_SIZE; // 320 KiB total arena
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
-const TRAMPOLINE_STRIDE: usize = 8; // 6-byte `jmp [rip+disp32]` + 2-byte nop padding
+const TRAMPOLINE_STRIDE: usize = 8; // 1-byte `int3`/`nop` trace hook + 6-byte `jmp [rip+disp32]` + 1-byte nop padding
 
 const CONTEXT_MASK: u32 = CONTEXT_CONTROL_AMD64
     | CONTEXT_INTEGER_AMD64
@@ -202,14 +204,22 @@ struct ExecCompletion {
     ctx: AlignedContext,
     simd: SimdState,
     exited: Option<u32>,
+    traces: Vec<String>,
 }
 
 enum DebugCmd {
+    ConfigureTrace {
+        code_base: u64,
+        trampoline_base: u64,
+        export_names: Vec<&'static str>,
+        teb_address: Option<u64>,
+    },
     Run {
         entry_rip: u64,
         expected_bp: u64,
         ctx: Box<AlignedContext>,
         simd: Box<SimdState>,
+        trace_enabled: bool,
         sync_done: Option<mpsc::Sender<ExecCompletion>>,
     },
     Shutdown,
@@ -610,6 +620,8 @@ pub struct NativeWin64 {
     last_simd: SimdState,
     exited: Option<u32>,
     teb_address: Option<u64>,
+    trace_enabled: bool,
+    pending_traces: Vec<String>,
 }
 
 impl NativeWin64 {
@@ -819,6 +831,8 @@ impl NativeWin64 {
             last_simd: init.initial_simd,
             exited: None,
             teb_address: None,
+            trace_enabled: true,
+            pending_traces: Vec::new(),
         };
 
         // Arm the initial overlapped ReadFile on child stdout/stderr (kernel auto-posts to IOCP).
@@ -864,6 +878,15 @@ impl NativeWin64 {
 
         // Query real TEB (GS_BASE) of the child thread.
         instance.teb_address = query_thread_teb(instance.thread_handle);
+
+        if let Some(tx) = instance.cmd_tx.as_ref() {
+            let _ = tx.send(DebugCmd::ConfigureTrace {
+                code_base: instance.code_base,
+                trampoline_base: instance.code_base + TRAMPOLINE_OFFSET as u64,
+                export_names: instance.exports.iter().map(|e| e.name).collect(),
+                teb_address: instance.teb_address,
+            });
+        }
 
         // Initialize thread context: keep real OS stack, segment selectors, and flags;
         // zero general-purpose volatile registers for a clean initial REPL state.
@@ -979,6 +1002,76 @@ impl NativeWin64 {
         &self.exports
     }
 
+    pub fn trace_enabled(&self) -> bool {
+        self.trace_enabled
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        if self.trace_enabled == enabled {
+            return Ok(());
+        }
+        if self.exited.is_none() && self.code_base != 0 && !self.exports.is_empty() {
+            let trampoline_base = self.code_base + TRAMPOLINE_OFFSET as u64;
+            let lead_byte = if enabled { 0xCCu8 } else { 0x90u8 };
+            let mut old_prot = 0u32;
+            // SAFETY: `trampoline_base` (`PAGE_SIZE` bytes) is a page-aligned subrange of our child arena.
+            let ok_rw = unsafe {
+                VirtualProtectEx(
+                    self.process_handle,
+                    trampoline_base as *const c_void,
+                    PAGE_SIZE,
+                    PAGE_READWRITE,
+                    &mut old_prot,
+                )
+            };
+            if ok_rw == 0 {
+                return Err(format!(
+                    "VirtualProtectEx(trampolines -> RW) failed: {}",
+                    last_win32_error_msg()
+                ));
+            }
+            let mut write_res = Ok(());
+            for idx in 0..self.exports.len() {
+                let slot_addr = trampoline_base + (idx * TRAMPOLINE_STRIDE) as u64;
+                if let Err(e) = self.write_remote(slot_addr, &[lead_byte]) {
+                    write_res = Err(e);
+                    break;
+                }
+            }
+            // SAFETY: Restores the trampoline page back to `PAGE_EXECUTE_READ` (W^X).
+            let ok_rx = unsafe {
+                VirtualProtectEx(
+                    self.process_handle,
+                    trampoline_base as *const c_void,
+                    PAGE_SIZE,
+                    PAGE_EXECUTE_READ,
+                    &mut old_prot,
+                )
+            };
+            // SAFETY: `self.process_handle` is our child process and the trampoline region is mapped executable memory.
+            unsafe {
+                FlushInstructionCache(
+                    self.process_handle,
+                    trampoline_base as *const c_void,
+                    self.exports.len() * TRAMPOLINE_STRIDE,
+                );
+            }
+            write_res?;
+            if ok_rx == 0 {
+                return Err(format!(
+                    "VirtualProtectEx(trampolines -> RX) failed: {}",
+                    last_win32_error_msg()
+                ));
+            }
+        }
+        self.trace_enabled = enabled;
+        Ok(())
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_traces)
+    }
+
     pub fn iocp_notifier(&self) -> IocpNotifier {
         IocpNotifier {
             iocp: SendHandle(self.iocp),
@@ -1058,6 +1151,7 @@ impl NativeWin64 {
                         if comp.exited.is_some() {
                             self.exited = comp.exited;
                         }
+                        self.pending_traces.extend(comp.traces);
                         return Some(IocpEvent::ExecDone(comp.result));
                     }
                     if timeout_ms == 0 {
@@ -1217,6 +1311,7 @@ impl NativeWin64 {
             expected_bp,
             ctx: Box::new(self.last_ctx),
             simd: Box::new(self.last_simd.clone()),
+            trace_enabled: self.trace_enabled,
             sync_done: None,
         })
         .map_err(|_| "debugger thread channel closed".to_string())?;
@@ -1324,6 +1419,7 @@ impl NativeWin64 {
             expected_bp,
             ctx: Box::new(self.last_ctx),
             simd: Box::new(self.last_simd.clone()),
+            trace_enabled: self.trace_enabled,
             sync_done: Some(done_tx),
         })
         .map_err(|_| "debugger thread channel closed".to_string())?;
@@ -1335,6 +1431,7 @@ impl NativeWin64 {
                 if comp.exited.is_some() {
                     self.exited = comp.exited;
                 }
+                self.pending_traces.extend(comp.traces);
                 comp.result
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1345,6 +1442,7 @@ impl NativeWin64 {
                     if comp.exited.is_some() {
                         self.exited = comp.exited;
                     }
+                    self.pending_traces.extend(comp.traces);
                 }
                 Err("execution timed out (10s)".to_string())
             }
@@ -1569,14 +1667,15 @@ impl NativeWin64 {
                 let iat_slot = iat_base + (idx * 8) as u64;
                 let tramp_addr = trampoline_base + (idx * TRAMPOLINE_STRIDE) as u64;
 
-                // Encode `jmp qword ptr [rip + rel32]` (FF 25 <rel32>) + 2 NOPs.
-                // RIP after the 6-byte instruction is `tramp_addr + 6`.
-                let rel32 = (iat_slot as i64 - (tramp_addr as i64 + 6)) as i32;
+                // Encode 1-byte trace hook (`0xCC` int3 when tracing is enabled, `0x90` nop when off),
+                // followed by `jmp qword ptr [rip + rel32]` (FF 25 <rel32>) + 1 NOP padding.
+                // RIP after the 6-byte jmp instruction is `tramp_addr + 1 + 6 = tramp_addr + 7`.
+                let rel32 = (iat_slot as i64 - (tramp_addr as i64 + 7)) as i32;
                 iat_bytes.extend_from_slice(&target_addr.to_le_bytes());
+                tramp_bytes.push(if self.trace_enabled { 0xCC } else { 0x90 });
                 tramp_bytes.push(0xFF);
                 tramp_bytes.push(0x25);
                 tramp_bytes.extend_from_slice(&rel32.to_le_bytes());
-                tramp_bytes.push(0x90);
                 tramp_bytes.push(0x90);
 
                 self.export_map.insert(func_name, idx);
@@ -1908,16 +2007,33 @@ fn debugger_thread_main(
         return;
     }
 
+    let mut trace_code_base = 0u64;
+    let mut trace_trampoline_base = 0u64;
+    let mut trace_export_names: Vec<&'static str> = Vec::new();
+    let mut trace_teb: Option<u64> = None;
+
     // Event-driven debugger loop: sleeps in cmd_rx.recv() when idle,
     // and sleeps in WaitForDebugEvent(INFINITE) while child executes (0% polling).
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             DebugCmd::Shutdown => break,
+            DebugCmd::ConfigureTrace {
+                code_base,
+                trampoline_base,
+                export_names,
+                teb_address,
+            } => {
+                trace_code_base = code_base;
+                trace_trampoline_base = trampoline_base;
+                trace_export_names = export_names;
+                trace_teb = teb_address;
+            }
             DebugCmd::Run {
                 entry_rip,
                 expected_bp,
                 ctx,
                 simd,
+                trace_enabled,
                 sync_done,
             } => {
                 let mut ctx = *ctx;
@@ -1929,6 +2045,7 @@ fn debugger_thread_main(
                         ctx,
                         simd,
                         exited: None,
+                        traces: Vec::new(),
                     };
                     deliver_completion(comp, sync_done, &shared_completion, iocp);
                     continue;
@@ -1945,10 +2062,18 @@ fn debugger_thread_main(
                         ctx,
                         simd,
                         exited: None,
+                        traces: Vec::new(),
                     };
                     deliver_completion(comp, sync_done, &shared_completion, iocp);
                     continue;
                 }
+
+                let trampoline_end =
+                    trace_trampoline_base + (trace_export_names.len() * TRAMPOLINE_STRIDE) as u64;
+                let text_end = trace_code_base + TEXT_SECTION_SIZE as u64;
+                let mut pending_returns: Vec<PendingApiReturn> = Vec::new();
+                let mut traces: Vec<String> = Vec::new();
+                let mut truncated_traces: usize = 0;
 
                 let comp = loop {
                     // SAFETY: `DEBUG_EVENT` is a C POD output struct populated by `WaitForDebugEvent`.
@@ -1956,6 +2081,15 @@ fn debugger_thread_main(
                     // SAFETY: Called on the debugger thread that owns the debugged child process.
                     let got = unsafe { WaitForDebugEvent(&mut ev, INFINITE) };
                     if got == 0 {
+                        restore_pending_returns(
+                            pi.hProcess,
+                            trace_code_base,
+                            &mut pending_returns,
+                            &mut traces,
+                            &mut truncated_traces,
+                            true,
+                        );
+                        finalize_traces(&mut traces, truncated_traces);
                         break ExecCompletion {
                             result: Err(format!(
                                 "WaitForDebugEvent failed: {}",
@@ -1964,6 +2098,7 @@ fn debugger_thread_main(
                             ctx,
                             simd,
                             exited: None,
+                            traces,
                         };
                     }
                     match ev.dwDebugEventCode {
@@ -1976,6 +2111,262 @@ fn debugger_thread_main(
 
                             if ev.dwThreadId == main_tid || was_interrupted {
                                 last_event_tid = ev.dwThreadId;
+
+                                // Fast-path intermediate Win32 API trampoline / one-shot return breakpoints
+                                // without round-tripping full XSTATE until execution actually completes.
+                                if !was_interrupted && exc_code == EXCEPTION_BREAKPOINT {
+                                    let is_trampoline_hit = trace_enabled
+                                        && trace_trampoline_base != 0
+                                        && exc_addr >= trace_trampoline_base
+                                        && exc_addr < trampoline_end
+                                        && (exc_addr - trace_trampoline_base)
+                                            .is_multiple_of(TRAMPOLINE_STRIDE as u64);
+
+                                    if is_trampoline_hit {
+                                        let idx = ((exc_addr - trace_trampoline_base)
+                                            / TRAMPOLINE_STRIDE as u64)
+                                            as usize;
+                                        if let Ok(gpr_ctx) = read_thread_gpr_context(pi.hThread) {
+                                            let name = trace_export_names[idx];
+                                            let rsp = gpr_ctx.0.Rsp;
+                                            let args = [
+                                                gpr_ctx.0.Rcx,
+                                                gpr_ctx.0.Rdx,
+                                                gpr_ctx.0.R8,
+                                                gpr_ctx.0.R9,
+                                                read_remote_u64(
+                                                    pi.hProcess,
+                                                    rsp.wrapping_add(0x28),
+                                                )
+                                                .unwrap_or(0),
+                                                read_remote_u64(
+                                                    pi.hProcess,
+                                                    rsp.wrapping_add(0x30),
+                                                )
+                                                .unwrap_or(0),
+                                            ];
+                                            let call =
+                                                Win32CallEntry::capture(name, args, |a, n| {
+                                                    read_remote_bytes(pi.hProcess, a, n)
+                                                });
+                                            if is_win32_noreturn(name) {
+                                                push_trace(
+                                                    &mut traces,
+                                                    &mut truncated_traces,
+                                                    call.format_entry_only(),
+                                                );
+                                            } else if let Some(ret_addr) =
+                                                read_remote_u64(pi.hProcess, rsp)
+                                                && trace_code_base != 0
+                                                && ret_addr >= trace_code_base
+                                                && ret_addr < text_end
+                                            {
+                                                if ret_addr == expected_bp
+                                                    || pending_returns
+                                                        .iter()
+                                                        .any(|p| p.ret_addr == ret_addr)
+                                                {
+                                                    pending_returns.push(PendingApiReturn {
+                                                        ret_addr,
+                                                        patched_byte: None,
+                                                        call,
+                                                    });
+                                                } else if let Some(orig) =
+                                                    read_remote_bytes(pi.hProcess, ret_addr, 1)
+                                                {
+                                                    if orig[0] == 0xCC {
+                                                        pending_returns.push(PendingApiReturn {
+                                                            ret_addr,
+                                                            patched_byte: None,
+                                                            call,
+                                                        });
+                                                    } else if patch_text_byte(
+                                                        pi.hProcess,
+                                                        trace_code_base,
+                                                        ret_addr,
+                                                        0xCC,
+                                                    )
+                                                    .is_ok()
+                                                    {
+                                                        pending_returns.push(PendingApiReturn {
+                                                            ret_addr,
+                                                            patched_byte: Some(orig[0]),
+                                                            call,
+                                                        });
+                                                    } else {
+                                                        push_trace(
+                                                            &mut traces,
+                                                            &mut truncated_traces,
+                                                            call.format_entry_only(),
+                                                        );
+                                                    }
+                                                } else {
+                                                    push_trace(
+                                                        &mut traces,
+                                                        &mut truncated_traces,
+                                                        call.format_entry_only(),
+                                                    );
+                                                }
+                                            } else {
+                                                push_trace(
+                                                    &mut traces,
+                                                    &mut truncated_traces,
+                                                    call.format_entry_only(),
+                                                );
+                                            }
+                                        }
+
+                                        if let Err(err) = set_thread_rip(pi.hThread, exc_addr + 1) {
+                                            restore_pending_returns(
+                                                pi.hProcess,
+                                                trace_code_base,
+                                                &mut pending_returns,
+                                                &mut traces,
+                                                &mut truncated_traces,
+                                                true,
+                                            );
+                                            finalize_traces(&mut traces, truncated_traces);
+                                            break ExecCompletion {
+                                                result: Err(err),
+                                                ctx,
+                                                simd,
+                                                exited: None,
+                                                traces,
+                                            };
+                                        }
+                                        // SAFETY: Continues past the trampoline `int3` into `jmp [rip+rel32]` on this debugger thread.
+                                        unsafe {
+                                            ContinueDebugEvent(
+                                                ev.dwProcessId,
+                                                ev.dwThreadId,
+                                                DBG_CONTINUE,
+                                            );
+                                        }
+                                        continue;
+                                    }
+
+                                    if let Some(pos) =
+                                        pending_returns.iter().rposition(|p| p.ret_addr == exc_addr)
+                                    {
+                                        let ret_entry = pending_returns.remove(pos);
+                                        if let Some(orig) = ret_entry.patched_byte
+                                            && !pending_returns
+                                                .iter()
+                                                .any(|p| p.ret_addr == ret_entry.ret_addr)
+                                        {
+                                            let _ = patch_text_byte(
+                                                pi.hProcess,
+                                                trace_code_base,
+                                                ret_entry.ret_addr,
+                                                orig,
+                                            );
+                                        }
+
+                                        if exc_addr != expected_bp {
+                                            if let Ok(gpr_ctx) = read_thread_gpr_context(pi.hThread)
+                                            {
+                                                let last_err =
+                                                    read_teb_last_error(pi.hProcess, trace_teb);
+                                                let line = ret_entry.call.format_with_return(
+                                                    gpr_ctx.0.Rax,
+                                                    last_err,
+                                                    |a, n| read_remote_bytes(pi.hProcess, a, n),
+                                                );
+                                                push_trace(
+                                                    &mut traces,
+                                                    &mut truncated_traces,
+                                                    line,
+                                                );
+                                            }
+                                            if let Err(err) = set_thread_rip(pi.hThread, exc_addr) {
+                                                restore_pending_returns(
+                                                    pi.hProcess,
+                                                    trace_code_base,
+                                                    &mut pending_returns,
+                                                    &mut traces,
+                                                    &mut truncated_traces,
+                                                    true,
+                                                );
+                                                finalize_traces(&mut traces, truncated_traces);
+                                                break ExecCompletion {
+                                                    result: Err(err),
+                                                    ctx,
+                                                    simd,
+                                                    exited: None,
+                                                    traces,
+                                                };
+                                            }
+                                            // SAFETY: Resumes at the restored instruction at `ret_addr` on this debugger thread.
+                                            unsafe {
+                                                ContinueDebugEvent(
+                                                    ev.dwProcessId,
+                                                    ev.dwThreadId,
+                                                    DBG_CONTINUE,
+                                                );
+                                            }
+                                            continue;
+                                        }
+
+                                        // `ret_addr == expected_bp`: complete the pending API trace AND end execution.
+                                        let (mut fresh, fresh_simd) =
+                                            match read_thread_context_xstate(pi.hThread) {
+                                                Ok(pair) => pair,
+                                                Err(err) => {
+                                                    restore_pending_returns(
+                                                        pi.hProcess,
+                                                        trace_code_base,
+                                                        &mut pending_returns,
+                                                        &mut traces,
+                                                        &mut truncated_traces,
+                                                        true,
+                                                    );
+                                                    finalize_traces(&mut traces, truncated_traces);
+                                                    break ExecCompletion {
+                                                        result: Err(err),
+                                                        ctx,
+                                                        simd,
+                                                        exited: None,
+                                                        traces,
+                                                    };
+                                                }
+                                            };
+                                        let last_err = read_teb_last_error(pi.hProcess, trace_teb);
+                                        let line = ret_entry.call.format_with_return(
+                                            fresh.0.Rax,
+                                            last_err,
+                                            |a, n| read_remote_bytes(pi.hProcess, a, n),
+                                        );
+                                        push_trace(&mut traces, &mut truncated_traces, line);
+                                        restore_pending_returns(
+                                            pi.hProcess,
+                                            trace_code_base,
+                                            &mut pending_returns,
+                                            &mut traces,
+                                            &mut truncated_traces,
+                                            true,
+                                        );
+                                        finalize_traces(&mut traces, truncated_traces);
+                                        fresh.0.Rip = expected_bp;
+                                        break ExecCompletion {
+                                            result: Ok(()),
+                                            ctx: fresh,
+                                            simd: fresh_simd,
+                                            exited: None,
+                                            traces,
+                                        };
+                                    }
+                                }
+
+                                restore_pending_returns(
+                                    pi.hProcess,
+                                    trace_code_base,
+                                    &mut pending_returns,
+                                    &mut traces,
+                                    &mut truncated_traces,
+                                    true,
+                                );
+                                finalize_traces(&mut traces, truncated_traces);
+
                                 let (mut fresh, fresh_simd) =
                                     match read_thread_context_xstate(pi.hThread) {
                                         Ok(pair) => pair,
@@ -1985,6 +2376,7 @@ fn debugger_thread_main(
                                                 ctx,
                                                 simd,
                                                 exited: None,
+                                                traces,
                                             };
                                         }
                                     };
@@ -1994,6 +2386,7 @@ fn debugger_thread_main(
                                         ctx: fresh,
                                         simd: fresh_simd,
                                         exited: None,
+                                        traces,
                                     };
                                 }
                                 if exc_code == EXCEPTION_BREAKPOINT {
@@ -2007,6 +2400,7 @@ fn debugger_thread_main(
                                         ctx: fresh,
                                         simd: fresh_simd,
                                         exited: None,
+                                        traces,
                                     };
                                 }
                                 let msg = format_win32_exception(
@@ -2020,6 +2414,7 @@ fn debugger_thread_main(
                                     ctx: fresh,
                                     simd: fresh_simd,
                                     exited: None,
+                                    traces,
                                 };
                             } else {
                                 // Secondary thread (e.g., created via CreateThread): keep it running.
@@ -2041,6 +2436,15 @@ fn debugger_thread_main(
                             unsafe {
                                 ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
                             }
+                            restore_pending_returns(
+                                pi.hProcess,
+                                trace_code_base,
+                                &mut pending_returns,
+                                &mut traces,
+                                &mut truncated_traces,
+                                false,
+                            );
+                            finalize_traces(&mut traces, truncated_traces);
                             let exit_msg = if exit_code >= 0x8000_0000 {
                                 format!(
                                     "child process exited with code {} (0x{:08x}) (type ':reset' to restart)",
@@ -2057,6 +2461,7 @@ fn debugger_thread_main(
                                 ctx,
                                 simd,
                                 exited: Some(exit_code),
+                                traces,
                             };
                         }
                         LOAD_DLL_DEBUG_EVENT => {
@@ -2090,6 +2495,181 @@ fn debugger_thread_main(
             }
         }
     }
+}
+
+struct PendingApiReturn {
+    ret_addr: u64,
+    patched_byte: Option<u8>,
+    call: Win32CallEntry,
+}
+
+fn push_trace(traces: &mut Vec<String>, truncated: &mut usize, line: String) {
+    if traces.len() < MAX_TRACES_PER_EXEC {
+        traces.push(line);
+    } else {
+        *truncated += 1;
+    }
+}
+
+fn finalize_traces(traces: &mut Vec<String>, truncated: usize) {
+    if truncated > 0 {
+        traces.push(format!("... (+{} calls truncated)", truncated));
+    }
+}
+
+fn restore_pending_returns(
+    process_handle: HANDLE,
+    code_base: u64,
+    pending: &mut Vec<PendingApiReturn>,
+    traces: &mut Vec<String>,
+    truncated: &mut usize,
+    child_alive: bool,
+) {
+    while let Some(ret_entry) = pending.pop() {
+        if child_alive
+            && let Some(orig) = ret_entry.patched_byte
+            && !pending.iter().any(|p| p.ret_addr == ret_entry.ret_addr)
+        {
+            let _ = patch_text_byte(process_handle, code_base, ret_entry.ret_addr, orig);
+        }
+        push_trace(traces, truncated, ret_entry.call.format_entry_only());
+    }
+}
+
+fn read_remote_bytes(process_handle: HANDLE, addr: u64, size: usize) -> Option<Vec<u8>> {
+    if addr == 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let mut read = 0usize;
+    // SAFETY: `process_handle` is our debugged child process and `buf` has `size` writable bytes; remote `addr` is validated by the kernel.
+    let ok = unsafe {
+        ReadProcessMemory(
+            process_handle,
+            addr as *const c_void,
+            buf.as_mut_ptr().cast(),
+            size,
+            &mut read,
+        )
+    };
+    if ok == 0 || read == 0 {
+        None
+    } else {
+        buf.truncate(read);
+        Some(buf)
+    }
+}
+
+fn read_remote_u64(process_handle: HANDLE, addr: u64) -> Option<u64> {
+    let bytes = read_remote_bytes(process_handle, addr, 8)?;
+    let arr: [u8; 8] = bytes.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn read_teb_last_error(process_handle: HANDLE, teb_address: Option<u64>) -> Option<u32> {
+    let teb = teb_address?;
+    // On Windows x64, `TEB.LastErrorValue` is located at offset `0x68`.
+    let bytes = read_remote_bytes(process_handle, teb.wrapping_add(0x68), 4)?;
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_thread_gpr_context(thread_handle: HANDLE) -> Result<AlignedContext, String> {
+    let mut ctx = AlignedContext::default();
+    ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+    // SAFETY: `thread_handle` is our stopped debuggee thread and `&mut ctx.0` is 16-byte aligned with valid `ContextFlags`.
+    if unsafe { GetThreadContext(thread_handle, &mut ctx.0) } == 0 {
+        return Err(format!(
+            "GetThreadContext(GPR) failed: {}",
+            last_win32_error_msg()
+        ));
+    }
+    Ok(ctx)
+}
+
+fn set_thread_rip(thread_handle: HANDLE, rip: u64) -> Result<(), String> {
+    let mut ctx = AlignedContext::default();
+    ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+    // SAFETY: `thread_handle` is our stopped debuggee thread and `&mut ctx.0` is 16-byte aligned with `CONTEXT_CONTROL_AMD64`.
+    if unsafe { GetThreadContext(thread_handle, &mut ctx.0) } == 0 {
+        return Err(format!(
+            "GetThreadContext(RIP) failed: {}",
+            last_win32_error_msg()
+        ));
+    }
+    ctx.0.Rip = rip;
+    // SAFETY: `thread_handle` is our stopped debuggee thread and `&ctx.0` is a valid initialized `CONTEXT`.
+    if unsafe { SetThreadContext(thread_handle, &ctx.0) } == 0 {
+        return Err(format!(
+            "SetThreadContext(RIP) failed: {}",
+            last_win32_error_msg()
+        ));
+    }
+    Ok(())
+}
+
+fn patch_text_byte(
+    process_handle: HANDLE,
+    code_base: u64,
+    addr: u64,
+    byte: u8,
+) -> Result<(), String> {
+    let mut old_prot = 0u32;
+    // SAFETY: `code_base` (`TEXT_SECTION_SIZE` bytes) is the page-aligned `.text` subrange of our child arena.
+    if unsafe {
+        VirtualProtectEx(
+            process_handle,
+            code_base as *const c_void,
+            TEXT_SECTION_SIZE,
+            PAGE_READWRITE,
+            &mut old_prot,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "VirtualProtectEx(.text -> RW) failed: {}",
+            last_win32_error_msg()
+        ));
+    }
+    let mut written = 0usize;
+    // SAFETY: `process_handle` is our debugged child process and `addr` is within `.text` with 1 writable byte.
+    let write_ok = unsafe {
+        WriteProcessMemory(
+            process_handle,
+            addr as *const c_void,
+            (&raw const byte).cast(),
+            1,
+            &mut written,
+        )
+    };
+    // SAFETY: Restores the `.text` subrange of our child arena back to `PAGE_EXECUTE_READ` (W^X).
+    let rx_ok = unsafe {
+        VirtualProtectEx(
+            process_handle,
+            code_base as *const c_void,
+            TEXT_SECTION_SIZE,
+            PAGE_EXECUTE_READ,
+            &mut old_prot,
+        )
+    };
+    // SAFETY: `process_handle` is our child process and `addr` is within mapped executable `.text`.
+    unsafe {
+        FlushInstructionCache(process_handle, addr as *const c_void, 1);
+    }
+    if write_ok == 0 || written != 1 {
+        return Err(format!(
+            "WriteProcessMemory(0x{:016x}, 1) failed: {}",
+            addr,
+            last_win32_error_msg()
+        ));
+    }
+    if rx_ok == 0 {
+        return Err(format!(
+            "VirtualProtectEx(.text -> RX) failed: {}",
+            last_win32_error_msg()
+        ));
+    }
+    Ok(())
 }
 
 fn deliver_completion(

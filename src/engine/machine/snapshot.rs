@@ -155,6 +155,12 @@ impl<'a> Machine<'a> {
         if cur_syntax != fresh.syntax_name() {
             fresh.set_syntax_by_name(&cur_syntax)?;
         }
+        let cur_trace = self.trace_enabled();
+        if self.backend() == super::Backend::Native && cur_trace != fresh.trace_enabled() {
+            fresh
+                .set_trace_enabled(cur_trace)
+                .map_err(MachineError::Native)?;
+        }
         *self = fresh;
         Ok(())
     }

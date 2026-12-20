@@ -6,3 +6,4 @@ pub mod native_unix;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod native_win;
 pub mod statics;
+pub mod trace;

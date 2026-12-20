@@ -1157,3 +1157,117 @@ fn test_native_win_named_cpu_exceptions() {
         div_err
     );
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn test_native_win_api_call_trace_entry_return_and_toggle() {
+    let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+        .expect("spawn native win64 child");
+    assert!(m.trace_enabled());
+
+    m.apply_directive("section .rdata").unwrap();
+    m.apply_directive("msg db `ASj`").unwrap();
+    m.apply_directive("section .bss").unwrap();
+    m.apply_directive("inbuf resb 32").unwrap();
+    m.apply_directive("io_cnt resd 1").unwrap();
+    m.apply_directive("section .text").unwrap();
+
+    // 1. Single-instruction `call GetStdHandle` where ret_addr == expected_bp.
+    for ins in ["sub rsp, 40", "mov ecx, -11", "call GetStdHandle"] {
+        let enc = m.asm_verified(ins, m.code_address()).unwrap();
+        m.execute_instruction(enc.bytes).unwrap();
+    }
+    let traces1 = m.drain_traces();
+    assert_eq!(traces1.len(), 1, "expected 1 trace, got: {:?}", traces1);
+    assert!(
+        traces1[0].starts_with("GetStdHandle(nStdHandle=STD_OUTPUT_HANDLE) = 0x"),
+        "unexpected GetStdHandle trace: {}",
+        traces1[0]
+    );
+
+    // 2. Multi-instruction block calling WriteFile (ret_addr != expected_bp) with buffer + [written] preview.
+    let write_block = vec![
+        "do_write:".to_string(),
+        "    mov rcx, rax".to_string(),
+        "    lea rdx, [rel msg]".to_string(),
+        "    mov r8d, 3".to_string(),
+        "    lea r9, [rel io_cnt]".to_string(),
+        "    mov qword [rsp+32], 0".to_string(),
+        "    call WriteFile".to_string(),
+        "    add rsp, 40".to_string(),
+    ];
+    let res = m.run_text_block(&write_block).unwrap();
+    match res {
+        BlockResult::Executed { exec_error, .. } => assert!(exec_error.is_none()),
+        _ => panic!("expected executed block"),
+    }
+    let traces2 = m.drain_traces();
+    assert_eq!(
+        traces2.len(),
+        1,
+        "expected 1 WriteFile trace, got: {:?}",
+        traces2
+    );
+    assert!(
+        traces2[0].contains("WriteFile(hFile=0x")
+            && traces2[0].contains("\"ASj\"")
+            && traces2[0].contains("nBytes=3")
+            && traces2[0].contains("[3]")
+            && traces2[0].contains("lpOverlapped=NULL) = 1"),
+        "unexpected WriteFile trace: {}",
+        traces2[0]
+    );
+
+    // 3. ReadFile trace captures newly read stdin bytes on return.
+    m.write_child_stdin(b"hi!\n").unwrap();
+    let read_block = vec![
+        "do_read:".to_string(),
+        "    sub rsp, 40".to_string(),
+        "    mov ecx, -10".to_string(),
+        "    call GetStdHandle".to_string(),
+        "    mov rcx, rax".to_string(),
+        "    lea rdx, [rel inbuf]".to_string(),
+        "    mov r8d, 32".to_string(),
+        "    lea r9, [rel io_cnt]".to_string(),
+        "    mov qword [rsp+32], 0".to_string(),
+        "    call ReadFile".to_string(),
+        "    add rsp, 40".to_string(),
+    ];
+    let res_read = m.run_text_block(&read_block).unwrap();
+    match res_read {
+        BlockResult::Executed { exec_error, .. } => assert!(exec_error.is_none()),
+        _ => panic!("expected executed block"),
+    }
+    let traces3 = m.drain_traces();
+    assert_eq!(traces3.len(), 2, "expected 2 traces, got: {:?}", traces3);
+    assert!(
+        traces3[0].starts_with("GetStdHandle(nStdHandle=STD_INPUT_HANDLE) = 0x"),
+        "unexpected stdin GetStdHandle trace: {}",
+        traces3[0]
+    );
+    assert!(
+        traces3[1].contains("ReadFile(hFile=0x")
+            && traces3[1].contains("\"hi!\\n\"")
+            && traces3[1].contains("[4]")
+            && traces3[1].ends_with(") = 1"),
+        "unexpected ReadFile trace: {}",
+        traces3[1]
+    );
+
+    // 4. Disable tracing -> calls still work with 0 traces emitted; preserved across :reset.
+    m.set_trace_enabled(false).unwrap();
+    assert!(!m.trace_enabled());
+    let enc = m
+        .asm_verified(
+            "sub rsp, 40; mov ecx, -11; call GetStdHandle; add rsp, 40",
+            m.code_address(),
+        )
+        .unwrap();
+    m.execute_instruction(enc.bytes).unwrap();
+    assert!(m.drain_traces().is_empty());
+
+    m.reset().unwrap();
+    assert!(!m.trace_enabled());
+    m.set_trace_enabled(true).unwrap();
+    assert!(m.trace_enabled());
+}
