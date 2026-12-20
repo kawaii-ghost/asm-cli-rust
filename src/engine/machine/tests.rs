@@ -800,7 +800,7 @@ fn test_syntax_switch_roundtrip() {
         .asm_verified("movq $10, %rax", m.code_address())
         .unwrap_err();
     assert!(
-        plain_err.contains("Keystone membaca 10 sebagai 0x10") && plain_err.contains("0x0A"),
+        plain_err.contains("Keystone parsed 10 as 0x10") && plain_err.contains("0x0A"),
         "unexpected error: {}",
         plain_err
     );
@@ -835,7 +835,7 @@ fn test_non_intel_radix_guard() {
         m.set_syntax_by_name(syntax).unwrap();
         let err = m.asm_verified(insn, addr).unwrap_err();
         assert!(
-            err.contains("Keystone membaca 10 sebagai 0x10") && err.contains("0x0A"),
+            err.contains("Keystone parsed 10 as 0x10") && err.contains("0x0A"),
             "syntax {} error mismatch: {}",
             syntax,
             err
@@ -849,7 +849,7 @@ fn test_non_intel_radix_guard() {
         m.set_syntax_by_name(syntax).unwrap();
         let err = m.asm_verified(insn, addr).unwrap_err();
         assert!(
-            err.contains("Keystone membaca -11 sebagai -0x11") && err.contains("-0x0B"),
+            err.contains("Keystone parsed -11 as -0x11") && err.contains("-0x0B"),
             "negative syntax {} error mismatch: {}",
             syntax,
             err
@@ -859,7 +859,7 @@ fn test_non_intel_radix_guard() {
     m.set_syntax_by_name("nasm").unwrap();
     let displ_err = m.asm_verified("lea rax, [rsp+16]", addr).unwrap_err();
     assert!(
-        displ_err.contains("Keystone membaca 16 sebagai 0x16") && displ_err.contains("0x10"),
+        displ_err.contains("Keystone parsed 16 as 0x16") && displ_err.contains("0x10"),
         "unexpected displacement error: {}",
         displ_err
     );
@@ -983,12 +983,12 @@ fn test_keystone_friendly_error_and_multi_stmt_mnemonic() {
     let err_op = m
         .asm_verified("mov rax, qword ptr [rsp+], 1", m.code_address())
         .unwrap_err();
-    assert!(err_op.contains("operand") || err_op.contains("kurung"));
+    assert!(err_op.contains("operand") || err_op.contains("brackets"));
 
     let err_sym = m
         .asm_verified("mov rax, undefined_symbol_xyz", m.code_address())
         .unwrap_err();
-    assert!(err_sym.contains("simbol") || err_sym.contains("ASM_SYMBOL_MISSING"));
+    assert!(err_sym.contains("symbol") || err_sym.contains("ASM_SYMBOL_MISSING"));
 
     let err_mn = m
         .asm_verified("definitely_not_an_insn rax, 1", m.code_address())
