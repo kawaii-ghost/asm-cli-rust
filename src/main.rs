@@ -705,7 +705,72 @@ fn run_plain_repl(m: &mut Machine<'_>) {
     }
 }
 
-fn main() {
+#[cfg(windows)]
+struct ConsoleUtf8Guard {
+    prev_input_cp: Option<u32>,
+    prev_output_cp: Option<u32>,
+}
+
+#[cfg(windows)]
+impl ConsoleUtf8Guard {
+    fn enable() -> Self {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleCP, GetConsoleOutputCP, SetConsoleCP, SetConsoleOutputCP,
+        };
+
+        const CP_UTF8: u32 = 65001;
+
+        // SAFETY: `GetConsoleCP` and `GetConsoleOutputCP` take no arguments and have no memory safety preconditions.
+        let prev_in = unsafe { GetConsoleCP() };
+        // SAFETY: `GetConsoleOutputCP` takes no arguments and has no memory safety preconditions.
+        let prev_out = unsafe { GetConsoleOutputCP() };
+
+        let prev_input_cp = if prev_in != 0 && prev_in != CP_UTF8 {
+            // SAFETY: `SetConsoleCP` takes a plain integer code page value and has no memory safety preconditions.
+            if unsafe { SetConsoleCP(CP_UTF8) } != 0 {
+                Some(prev_in)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let prev_output_cp = if prev_out != 0 && prev_out != CP_UTF8 {
+            // SAFETY: `SetConsoleOutputCP` takes a plain integer code page value and has no memory safety preconditions.
+            if unsafe { SetConsoleOutputCP(CP_UTF8) } != 0 {
+                Some(prev_out)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Self {
+            prev_input_cp,
+            prev_output_cp,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleUtf8Guard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+
+        if let Some(cp) = self.prev_input_cp {
+            // SAFETY: `SetConsoleCP` takes a previously queried integer code page value and has no memory safety preconditions.
+            let _ = unsafe { SetConsoleCP(cp) };
+        }
+        if let Some(cp) = self.prev_output_cp {
+            // SAFETY: `SetConsoleOutputCP` takes a previously queried integer code page value and has no memory safety preconditions.
+            let _ = unsafe { SetConsoleOutputCP(cp) };
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
     #[cfg(all(windows, target_arch = "x86_64"))]
     if std::env::args().any(|a| a == "--internal-stub") {
         crate::engine::native_win::run_stub();
@@ -730,6 +795,9 @@ fn main() {
 
     // let args: Vec<String> = env::args().collect();
     let args = Args::parse();
+
+    #[cfg(windows)]
+    let _console_cp_guard = ConsoleUtf8Guard::enable();
 
     let arch_name = match args.arch {
         Some(r) => r,
@@ -757,7 +825,7 @@ fn main() {
                 "failed to initialize machine (arch={}, backend={:?}): {:?}",
                 arch_name, backend, err
             );
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
     };
 
@@ -792,7 +860,7 @@ fn main() {
     if use_tui {
         if let Err(err) = tui::run_tui(&mut m, format!("{:?}", syntax)) {
             eprintln!("TUI error: {}", err);
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
     } else {
         println!("ass_syntax: {:?}", syntax);
@@ -802,6 +870,8 @@ fn main() {
         }
         run_plain_repl(&mut m);
     }
+
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -816,5 +886,37 @@ mod tests {
         assert_eq!(parse_permission("NONE"), Prot::NONE);
         assert_eq!(parse_permission("ALL"), Prot::ALL);
         assert_eq!(parse_permission("OTHER"), Prot::ALL);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_console_utf8_guard_restores_code_pages() {
+        use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleOutputCP};
+
+        // SAFETY: `GetConsoleCP` takes no arguments and has no memory safety preconditions.
+        let before_in = unsafe { GetConsoleCP() };
+        // SAFETY: `GetConsoleOutputCP` takes no arguments and has no memory safety preconditions.
+        let before_out = unsafe { GetConsoleOutputCP() };
+
+        {
+            let guard = ConsoleUtf8Guard::enable();
+            if before_in != 0 {
+                // SAFETY: `GetConsoleCP` takes no arguments and has no memory safety preconditions.
+                assert_eq!(unsafe { GetConsoleCP() }, 65001);
+            } else {
+                assert!(guard.prev_input_cp.is_none());
+            }
+            if before_out != 0 {
+                // SAFETY: `GetConsoleOutputCP` takes no arguments and has no memory safety preconditions.
+                assert_eq!(unsafe { GetConsoleOutputCP() }, 65001);
+            } else {
+                assert!(guard.prev_output_cp.is_none());
+            }
+        }
+
+        // SAFETY: `GetConsoleCP` takes no arguments and has no memory safety preconditions.
+        assert_eq!(unsafe { GetConsoleCP() }, before_in);
+        // SAFETY: `GetConsoleOutputCP` takes no arguments and has no memory safety preconditions.
+        assert_eq!(unsafe { GetConsoleOutputCP() }, before_out);
     }
 }
