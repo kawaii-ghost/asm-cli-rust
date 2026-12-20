@@ -133,22 +133,22 @@ fn format_keystone_error(err: keystone::Error, syntax: &str) -> String {
     let hint = match err {
         Error::ASM_INVALIDOPERAND => {
             if syntax == "intel" {
-                "operand tidak valid (di sintaks Intel, ukuran memori butuh e.g. 'qword ptr [rsp+32]')"
+                "invalid operand (Intel syntax requires explicit memory size, e.g. 'qword ptr [rsp+32]')"
             } else {
-                "operand tidak valid untuk instruksi atau mode saat ini"
+                "invalid operand for instruction or current mode"
             }
         }
-        Error::ASM_MNEMONICFAIL => "mnemonic instruksi tidak dikenal atau tidak valid di mode ini",
+        Error::ASM_MNEMONICFAIL => "unknown or invalid instruction mnemonic for current mode",
         Error::ASM_SYMBOL_MISSING => {
-            "simbol atau label belum terdefinisi (tambahkan bagian static / label lebih dulu)"
+            "undefined symbol or label (define static data or label first)"
         }
         Error::ASM_EXPR_TOKEN | Error::ASM_TOKEN_INVALID => {
-            "token atau ekspresi tidak valid (periksa sintaks / tanda kutip / literal hex 0x..)"
+            "invalid token or expression (check syntax, quotes, or 0x.. hex literals)"
         }
         Error::ASM_EXPR_BRACKET | Error::ASM_RPAREN => {
-            "kurung memori `[` / `]` atau `(` / `)` tidak seimbang atau tidak valid"
+            "unbalanced or invalid memory brackets '[' / ']' or parentheses '(' / ')'"
         }
-        Error::ASM_VARIANT_INVALID => "varian instruksi tidak didukung pada arsitektur ini",
+        Error::ASM_VARIANT_INVALID => "instruction variant is not supported on this architecture",
         _ => return format!("{:?}", err),
     };
     format!("{} ({:?})", hint, err)
@@ -336,11 +336,11 @@ fn check_non_intel_radix_trap(
         if has_hex && !has_dec {
             if neg {
                 return Err(format!(
-                    "Keystone membaca -{digits} sebagai -0x{digits} di sintaks {syntax}, pakai -0x{dec:02X}"
+                    "Keystone parsed -{digits} as -0x{digits} in {syntax} syntax; use -0x{dec:02X}"
                 ));
             }
             return Err(format!(
-                "Keystone membaca {digits} sebagai 0x{digits} di sintaks {syntax}, pakai 0x{dec:02X}"
+                "Keystone parsed {digits} as 0x{digits} in {syntax} syntax; use 0x{dec:02X}"
             ));
         }
     }

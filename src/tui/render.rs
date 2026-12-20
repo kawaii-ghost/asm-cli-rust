@@ -58,19 +58,23 @@ impl TuiApp {
             (outer[0], outer[1], None, outer[2], outer[3])
         };
 
+        let default_style = Style::default();
+        let dim_style = Style::default().add_modifier(Modifier::DIM);
+        let changed_style = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let bp_style = Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD);
+        let err_style = Style::default().fg(Color::Red);
+
         // 1. Header
         let header_text = format!(
             " {} | syntax: {} ",
             machine.status_summary(),
             self.syntax_label
         );
-        let header = Paragraph::new(Line::from(Span::styled(
-            header_text,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .block(
+        let header = Paragraph::new(Line::from(Span::styled(header_text, changed_style))).block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(" asm-cli-rust "),
@@ -88,14 +92,12 @@ impl TuiApp {
                     8 => format!("0x{:016x}", entry.value),
                     _ => format!("0x{:x}", entry.value),
                 };
-                spans.push(Span::styled(padded, Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(padded, dim_style));
                 spans.push(Span::raw(": "));
                 let val_style = if entry.changed {
-                    Style::default()
-                        .fg(Color::LightCyan)
-                        .add_modifier(Modifier::BOLD)
+                    changed_style
                 } else {
-                    Style::default().fg(Color::White)
+                    default_style
                 };
                 spans.push(Span::styled(val_str, val_style));
                 spans.push(Span::raw("  "));
@@ -107,13 +109,7 @@ impl TuiApp {
         let mut flag_spans = vec![Span::styled("flags: ", Style::default().fg(Color::Yellow))];
         for f in &self.regs.flags {
             let text = format!("{}({}) ", f.name, usize::from(f.set));
-            let style = if f.set {
-                Style::default()
-                    .fg(Color::LightCyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
+            let style = if f.set { changed_style } else { dim_style };
             flag_spans.push(Span::styled(text, style));
         }
         reg_lines.push(Line::from(flag_spans));
@@ -122,18 +118,13 @@ impl TuiApp {
             let mut watch_spans = vec![Span::styled("watch: ", Style::default().fg(Color::Yellow))];
             for w in &self.watch_display {
                 let val_style = if w.changed {
-                    Style::default()
-                        .fg(Color::LightCyan)
-                        .add_modifier(Modifier::BOLD)
+                    changed_style
                 } else if w.raw.is_none() {
-                    Style::default().fg(Color::LightRed)
+                    err_style
                 } else {
-                    Style::default().fg(Color::White)
+                    default_style
                 };
-                watch_spans.push(Span::styled(
-                    format!("{}=", w.expr),
-                    Style::default().fg(Color::DarkGray),
-                ));
+                watch_spans.push(Span::styled(format!("{}=", w.expr), dim_style));
                 watch_spans.push(Span::styled(format!("{}  ", w.display), val_style));
             }
             reg_lines.push(Line::from(watch_spans));
@@ -149,11 +140,9 @@ impl TuiApp {
         if let Some(s_area) = simd_area {
             let build_mxcsr_line = |mxcsr: u32, mxcsr_changed: bool| -> Line<'static> {
                 let mxcsr_style = if mxcsr_changed {
-                    Style::default()
-                        .fg(Color::LightCyan)
-                        .add_modifier(Modifier::BOLD)
+                    changed_style
                 } else {
-                    Style::default().fg(Color::White)
+                    default_style
                 };
                 let mut mx_spans = vec![
                     Span::styled("mxcsr: ", Style::default().fg(Color::Yellow)),
@@ -168,13 +157,7 @@ impl TuiApp {
                     ("pe", 5),
                 ] {
                     let set = ((mxcsr >> bit) & 1) == 1;
-                    let style = if set {
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::DarkGray)
-                    };
+                    let style = if set { changed_style } else { dim_style };
                     mx_spans.push(Span::styled(
                         format!("{}({}) ", name, usize::from(set)),
                         style,
@@ -189,17 +172,12 @@ impl TuiApp {
                     for chunk in self.xmm.regs.chunks(xmm_cols) {
                         let mut spans: Vec<Span<'_>> = Vec::new();
                         for entry in chunk {
-                            spans.push(Span::styled(
-                                format!("{:<5}", entry.name),
-                                Style::default().fg(Color::DarkGray),
-                            ));
+                            spans.push(Span::styled(format!("{:<5}", entry.name), dim_style));
                             spans.push(Span::raw(": "));
                             let val_style = if entry.changed {
-                                Style::default()
-                                    .fg(Color::LightCyan)
-                                    .add_modifier(Modifier::BOLD)
+                                changed_style
                             } else {
-                                Style::default().fg(Color::White)
+                                default_style
                             };
                             spans.push(Span::styled(format!("0x{:032x}", entry.value), val_style));
                             spans.push(Span::raw("  "));
@@ -214,17 +192,12 @@ impl TuiApp {
                     for chunk in self.ymm.regs.chunks(ymm_cols) {
                         let mut spans: Vec<Span<'_>> = Vec::new();
                         for entry in chunk {
-                            spans.push(Span::styled(
-                                format!("{:<5}", entry.name),
-                                Style::default().fg(Color::DarkGray),
-                            ));
+                            spans.push(Span::styled(format!("{:<5}", entry.name), dim_style));
                             spans.push(Span::raw(": "));
                             let val_style = if entry.changed {
-                                Style::default()
-                                    .fg(Color::LightCyan)
-                                    .add_modifier(Modifier::BOLD)
+                                changed_style
                             } else {
-                                Style::default().fg(Color::White)
+                                default_style
                             };
                             spans.push(Span::styled(format_vec_hex(&entry.value), val_style));
                             spans.push(Span::raw("  "));
@@ -238,17 +211,12 @@ impl TuiApp {
                     let mut lines = Vec::new();
                     for entry in &self.zmm.regs {
                         let val_style = if entry.changed {
-                            Style::default()
-                                .fg(Color::LightCyan)
-                                .add_modifier(Modifier::BOLD)
+                            changed_style
                         } else {
-                            Style::default().fg(Color::White)
+                            default_style
                         };
                         lines.push(Line::from(vec![
-                            Span::styled(
-                                format!("{:<5}", entry.name),
-                                Style::default().fg(Color::DarkGray),
-                            ),
+                            Span::styled(format!("{:<5}", entry.name), dim_style),
                             Span::raw(": "),
                             Span::styled(format_vec_hex(&entry.value), val_style),
                         ]));
@@ -256,16 +224,11 @@ impl TuiApp {
                     let mut k_spans: Vec<Span<'_>> = Vec::new();
                     for k in &self.zmm.k_regs {
                         let k_style = if k.changed {
-                            Style::default()
-                                .fg(Color::LightCyan)
-                                .add_modifier(Modifier::BOLD)
+                            changed_style
                         } else {
-                            Style::default().fg(Color::White)
+                            default_style
                         };
-                        k_spans.push(Span::styled(
-                            format!("{}:", k.name),
-                            Style::default().fg(Color::DarkGray),
-                        ));
+                        k_spans.push(Span::styled(format!("{}:", k.name), dim_style));
                         k_spans.push(Span::styled(format!("0x{:x} ", k.value), k_style));
                     }
                     lines.push(Line::from(k_spans));
@@ -299,35 +262,17 @@ impl TuiApp {
         // 3a. Stack panel
         let mut stack_lines: Vec<Line<'_>> = Vec::new();
         if let Some(err) = &self.stack.error {
-            stack_lines.push(Line::from(Span::styled(
-                err.clone(),
-                Style::default().fg(Color::Red),
-            )));
+            stack_lines.push(Line::from(Span::styled(err.clone(), err_style)));
         } else {
             for row in &self.stack.rows {
                 let (marker, marker_style) = if row.has_sp && row.has_bp {
-                    (
-                        "←sp/bp ",
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD),
-                    )
+                    ("←sp/bp ", changed_style)
                 } else if row.has_sp {
-                    (
-                        "←rsp   ",
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD),
-                    )
+                    ("←rsp   ", changed_style)
                 } else if row.has_bp {
-                    (
-                        "←rbp   ",
-                        Style::default()
-                            .fg(Color::LightMagenta)
-                            .add_modifier(Modifier::BOLD),
-                    )
+                    ("←rbp   ", bp_style)
                 } else {
-                    ("       ", Style::default().fg(Color::DarkGray))
+                    ("       ", dim_style)
                 };
                 let addr_str = match self.stack.byte_size {
                     4 => format!("{:08x} : ", row.address),
@@ -336,26 +281,22 @@ impl TuiApp {
                 };
                 let mut spans = vec![
                     Span::styled(marker, marker_style),
-                    Span::styled(addr_str, Style::default().fg(Color::DarkGray)),
+                    Span::styled(addr_str, dim_style),
                 ];
                 for word in &row.words {
                     let style = if word.is_sp {
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD)
+                        changed_style
                     } else if word.is_bp {
-                        Style::default()
-                            .fg(Color::LightMagenta)
-                            .add_modifier(Modifier::BOLD)
+                        bp_style
                     } else {
-                        Style::default().fg(Color::White)
+                        default_style
                     };
                     spans.push(Span::styled(format!("{} ", word.hex), style));
                 }
                 if !row.annotations.is_empty() {
                     spans.push(Span::styled(
                         format!("; {}", row.annotations.join(", ")),
-                        Style::default().fg(Color::DarkGray),
+                        dim_style,
                     ));
                 }
                 stack_lines.push(Line::from(spans));
@@ -393,9 +334,9 @@ impl TuiApp {
         let mut wrapped_lines: Vec<Line<'_>> = Vec::new();
         for entry in &self.logs {
             let style = match entry.kind {
-                LogKind::Command => Style::default().fg(Color::White),
-                LogKind::Info => Style::default().fg(Color::DarkGray),
-                LogKind::Error => Style::default().fg(Color::LightRed),
+                LogKind::Command => default_style.add_modifier(Modifier::BOLD),
+                LogKind::Info => dim_style,
+                LogKind::Error => err_style,
             };
             for chunk in wrap_text(&entry.text, log_inner_width) {
                 wrapped_lines.push(Line::from(Span::styled(chunk, style)));
@@ -417,9 +358,9 @@ impl TuiApp {
         let console_inner_width = right_panels[1].width.saturating_sub(2).max(1) as usize;
         let console_inner_height = right_panels[1].height.saturating_sub(2) as usize;
         let output_style = Style::default()
-            .fg(Color::LightGreen)
+            .fg(Color::Green)
             .add_modifier(Modifier::BOLD);
-        let input_style = Style::default().fg(Color::LightYellow);
+        let input_style = Style::default().fg(Color::Blue);
         let mut wrapped_console: Vec<Line<'_>> = Vec::new();
         for entry in &self.console_lines {
             let style = match entry.kind {
@@ -437,15 +378,15 @@ impl TuiApp {
                 Span::styled(
                     " Console ",
                     Style::default()
-                        .fg(Color::LightYellow)
+                        .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(Color::LightYellow),
+                Style::default().fg(Color::Yellow),
             )
         } else {
             (
                 Span::styled(" Console ", Style::default().fg(Color::Green)),
-                Style::default(),
+                default_style,
             )
         };
         let console_widget = Paragraph::new(wrapped_console[console_start..console_total].to_vec())
@@ -482,15 +423,15 @@ impl TuiApp {
             format!("[{}] >> ", active_sec.label())
         };
         let prompt_color = if is_running {
-            Color::LightYellow
+            Color::Yellow
         } else {
-            Color::LightRed
+            Color::Red
         };
         let input_title = if is_running {
             Span::styled(
                 " Stdin (child running) ",
                 Style::default()
-                    .fg(Color::LightYellow)
+                    .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
@@ -509,10 +450,7 @@ impl TuiApp {
             Block::default()
                 .borders(Borders::ALL)
                 .title(input_title)
-                .title_bottom(Line::from(Span::styled(
-                    help_hint,
-                    Style::default().fg(Color::DarkGray),
-                ))),
+                .title_bottom(Line::from(Span::styled(help_hint, dim_style))),
         );
         frame.render_widget(input_widget, input_area);
 

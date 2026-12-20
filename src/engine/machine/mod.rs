@@ -676,7 +676,7 @@ impl<'a> Machine<'a> {
                     && pc != end
                 {
                     self.last_exec_warning = Some(format!(
-                        "berhenti sebelum akhir di 0x{:x} (target 0x{:x}; mungkin batas 1000 instruksi / 10 detik, atau lompatan keluar)",
+                        "stopped before end at 0x{:x} (target 0x{:x}; hit 1000-instruction / 10s limit or jumped out of range)",
                         pc, end
                     ));
                 }
