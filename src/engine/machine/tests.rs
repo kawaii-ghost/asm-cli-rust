@@ -1271,3 +1271,111 @@ fn test_native_win_api_call_trace_entry_return_and_toggle() {
     m.set_trace_enabled(true).unwrap();
     assert!(m.trace_enabled());
 }
+
+#[test]
+fn test_run_nasm_file_unicorn_x64_forward_call_and_local_labels() {
+    let mut m = Machine::new_from_arch("x64").expect("init x64 unicorn");
+    m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+        .expect("configure unicorn");
+
+    let src = r#"
+bits 64
+default rel
+global main
+
+section .data
+    align 16
+seed:
+    dq 10h
+
+section .text
+main:
+    mov ecx, 0b0101     ; 5
+    call sum_to_n       ; forward call to helper below main
+    mov rbx, 'A'        ; 0x41
+    add rax, rbx
+    lea rdx, [rel seed]
+    add rax, qword [rdx]
+    mov rcx, 2
+.loop:                  ; local label with same name as sum_to_n.loop
+    inc rax
+    dec rcx
+    jnz .loop
+    ret
+
+sum_to_n:
+    xor eax, eax
+.loop:
+    add eax, ecx
+    dec ecx
+    jnz .loop
+    ret
+"#;
+    let rsp_before = m.reg_read_by_name("rsp").unwrap();
+    let res = m.run_nasm_file(src, None).expect("run nasm file");
+    assert_eq!(res.entry_label.as_deref(), Some("main"));
+    assert!(res.exec_error.is_none(), "exec error: {:?}", res.exec_error);
+    // 15 (sum 1..5) + 0x41 (65, 'A') + 0x10 (16, seed) + 2 (main.loop) = 98
+    assert_eq!(m.reg_read_by_name("rax").unwrap(), 98);
+    assert_eq!(m.reg_read_by_name("rsp").unwrap(), rsp_before);
+}
+
+#[test]
+fn test_run_nasm_file_unicorn_x32() {
+    let mut m = Machine::new_from_arch("x32").expect("init x32 unicorn");
+    m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+        .expect("configure unicorn");
+
+    let src = r#"
+bits 32
+global main
+
+section .text
+main:
+    mov eax, 10h
+    call double_eax
+    ret
+
+double_eax:
+    shl eax, 1
+    ret
+"#;
+    let res = m.run_nasm_file(src, None).expect("run x32 nasm file");
+    assert_eq!(res.entry_label.as_deref(), Some("main"));
+    assert!(res.exec_error.is_none(), "exec error: {:?}", res.exec_error);
+    assert_eq!(m.reg_read_by_name("eax").unwrap(), 0x20);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn test_run_nasm_file_native_win64_example() {
+    let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+        .expect("spawn native win64 child");
+    let src = std::fs::read_to_string("examples/nasm_program_win64.asm")
+        .expect("read nasm_program_win64.asm");
+    let res = m.run_nasm_file(&src, None).expect("run nasm win64 file");
+    assert_eq!(res.entry_label.as_deref(), Some("main"));
+    assert!(res.exec_error.is_none(), "exec error: {:?}", res.exec_error);
+    let traces = m.drain_traces();
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.starts_with("GetStdHandle(nStdHandle=STD_OUTPUT_HANDLE)")),
+        "missing GetStdHandle trace: {:?}",
+        traces
+    );
+    assert!(
+        traces.iter().any(|t| t.contains("WriteFile(")
+            && t.contains("\"Hello from NASM file mode!\\n\"")
+            && t.ends_with(") = 1")),
+        "missing WriteFile trace: {:?}",
+        traces
+    );
+    let out = String::from_utf8_lossy(&m.drain_child_output()).to_string();
+    assert!(
+        out.contains("Hello from NASM file mode!"),
+        "unexpected stdout: {:?}",
+        out
+    );
+    assert_eq!(m.reg_read_by_name("rax").unwrap(), 15);
+}

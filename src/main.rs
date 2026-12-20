@@ -43,6 +43,17 @@ struct Args {
     #[arg(long)]
     no_tui: bool,
 
+    /// Path to a NASM .asm file to assemble and execute as a whole program
+    file: Option<std::path::PathBuf>,
+
+    /// Entry label to execute when running a .asm file (default: global/main/_start)
+    #[arg(long)]
+    entry: Option<String>,
+
+    /// Enter interactive REPL/TUI after running a .asm file
+    #[arg(short = 'i', long)]
+    interactive: bool,
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[arg(long, hide = true)]
     internal_stub: bool,
@@ -531,11 +542,56 @@ fn handle_plain_top_level_line(
         }
         return false;
     }
+    if let Some(rest) = trimmed.strip_prefix(":run")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(path) = parts.first() {
+            let entry = parts.get(1).copied();
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    m.push_undo_snapshot();
+                    match m.run_nasm_file(&content, entry) {
+                        Ok(res) => {
+                            let label = res.entry_label.as_deref().unwrap_or("<start>");
+                            println!(
+                                "[run] {} (entry: {} @ 0x{:016x}, {} bytes)",
+                                path, label, res.entry_address, res.bytes_len
+                            );
+                            for trace_line in m.drain_traces() {
+                                println!("{} {}", Cyan.paint("[trace]"), trace_line);
+                            }
+                            if let Some(err) = res.exec_error {
+                                println!("execution error: {}", err);
+                            } else if let Some(warn) = m.take_exec_warning() {
+                                println!("execution warning: {}", warn);
+                            }
+                            let out = m.drain_child_output();
+                            if !out.is_empty() {
+                                print!("{}", String::from_utf8_lossy(&out));
+                                let _ = stdout.flush();
+                            }
+                            m.print_register();
+                            m.print_stack();
+                        }
+                        Err(err) => {
+                            let _ = m.undo();
+                            println!("run error: {}", err);
+                        }
+                    }
+                }
+                Err(e) => println!("run error: {}", e),
+            }
+        } else {
+            println!("usage: :run <path> [entry]");
+        }
+        return false;
+    }
     if trimmed.starts_with(':') {
         let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
         let msg = m.unsupported_simd_command_message(cmd).unwrap_or_else(|| {
             format!(
-                "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :trace, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :q)",
+                "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :trace, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :run, :save, :load, :stdin, :statics, :exports, :q)",
                 cmd
             )
         });
@@ -894,6 +950,57 @@ fn main() -> std::process::ExitCode {
         };
         m.set_syntax_by_name(syntax_name)
             .expect("failed to change assembler syntax");
+    }
+
+    // If a .asm file path was provided, assemble & execute it as a whole NASM program.
+    if let Some(ref file_path) = args.file {
+        let source = match std::fs::read_to_string(file_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("failed to read '{}': {}", file_path.display(), err);
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let mut exit_code = std::process::ExitCode::SUCCESS;
+        match m.run_nasm_file(&source, args.entry.as_deref()) {
+            Ok(res) => {
+                let label = res.entry_label.as_deref().unwrap_or("<start>");
+                println!(
+                    "[nasm] {} (entry: {} @ 0x{:016x}, {} bytes)",
+                    file_path.display(),
+                    label,
+                    res.entry_address,
+                    res.bytes_len
+                );
+                for trace_line in m.drain_traces() {
+                    println!("{} {}", Cyan.paint("[trace]"), trace_line);
+                }
+                let out = m.drain_child_output();
+                if !out.is_empty() {
+                    print!("{}", String::from_utf8_lossy(&out));
+                    let _ = io::stdout().flush();
+                }
+                if let Some(err) = res.exec_error {
+                    if err.contains("child process exited with code 0") {
+                        println!("{}", err);
+                    } else {
+                        eprintln!("execution error: {}", err);
+                        exit_code = std::process::ExitCode::FAILURE;
+                    }
+                } else if let Some(warn) = m.take_exec_warning() {
+                    eprintln!("execution warning: {}", warn);
+                }
+                m.print_register();
+                m.print_stack();
+            }
+            Err(err) => {
+                eprintln!("error: {}", err);
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+        if !args.interactive {
+            return exit_code;
+        }
     }
 
     let use_tui = !args.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal();

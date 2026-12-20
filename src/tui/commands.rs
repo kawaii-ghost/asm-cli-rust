@@ -1,4 +1,6 @@
-use crate::engine::machine::{ExecPoll, Machine, StartBlockResult, StartExecResult};
+use crate::engine::machine::{
+    ExecPoll, Machine, StartBlockResult, StartExecResult, StartNasmFileResult,
+};
 use crate::engine::statics::{
     BlockLineAction, DirectiveOutcome, PendingBlock, SectionKind, SectionLineAction, SectionScope,
     parse_stdin_command, starts_multiline_block,
@@ -37,6 +39,7 @@ impl TuiApp {
             ":unwatch",
             ":undo",
             ":reset",
+            ":run",
             ":save",
             ":load",
             ":clear",
@@ -480,6 +483,76 @@ impl TuiApp {
             return;
         }
 
+        if let Some(rest) = trimmed.strip_prefix(":run")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(path) = parts.first() {
+                let entry = parts.get(1).copied();
+                match std::fs::read_to_string(path) {
+                    Ok(content) => {
+                        machine.push_undo_snapshot();
+                        match machine.start_nasm_file(&content, entry) {
+                            Ok(StartNasmFileResult::Immediate(res)) => {
+                                let label = res.entry_label.as_deref().unwrap_or("<start>");
+                                self.push_log(
+                                    LogKind::Info,
+                                    format!(
+                                        "[run] {} (entry: {} @ 0x{:016x}, {} bytes)",
+                                        path, label, res.entry_address, res.bytes_len
+                                    ),
+                                );
+                                self.drain_and_log_traces(machine);
+                                if let Some(err) = res.exec_error {
+                                    self.push_log(
+                                        LogKind::Error,
+                                        format!("execution error: {}", err),
+                                    );
+                                } else if let Some(warn) = machine.take_exec_warning() {
+                                    self.push_log(
+                                        LogKind::Error,
+                                        format!("execution warning: {}", warn),
+                                    );
+                                }
+                                self.drain_and_log_stdout(machine);
+                                self.refresh_snapshots(machine);
+                            }
+                            Ok(StartNasmFileResult::Running {
+                                entry_label,
+                                entry_address,
+                                bytes_len,
+                                handle,
+                                ..
+                            }) => {
+                                let label = entry_label.as_deref().unwrap_or("<start>");
+                                self.push_log(
+                                    LogKind::Info,
+                                    format!(
+                                        "[run] {} (entry: {} @ 0x{:016x}, {} bytes)",
+                                        path, label, entry_address, bytes_len
+                                    ),
+                                );
+                                self.drain_and_log_stdout(machine);
+                                self.active_run = Some(handle);
+                            }
+                            Err(err) => {
+                                let _ = machine.undo();
+                                self.push_log(LogKind::Error, format!("run error: {}", err));
+                            }
+                        }
+                    }
+                    Err(e) => self.push_log(LogKind::Error, format!("run error: {}", e)),
+                }
+            } else {
+                self.push_log(LogKind::Error, "usage: :run <path> [entry]");
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         if let Some(rest) = trimmed.strip_prefix(":load")
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
@@ -671,7 +744,7 @@ impl TuiApp {
                 .unsupported_simd_command_message(cmd)
                 .unwrap_or_else(|| {
                     format!(
-                        "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :trace, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :clear, :q)",
+                        "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :trace, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :run, :save, :load, :stdin, :statics, :exports, :clear, :q)",
                         cmd
                     )
                 });

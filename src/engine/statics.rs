@@ -160,6 +160,50 @@ impl StaticManager {
         );
     }
 
+    pub fn align_section(&mut self, section: SectionKind, align: usize) -> Result<usize, String> {
+        if align == 0 || !align.is_power_of_two() {
+            return Err(format!(
+                "align value must be a non-zero power of two, got {}",
+                align
+            ));
+        }
+        let (cap, cursor) = match section {
+            SectionKind::Rodata => (self.layout.rodata_size, &mut self.rodata_cursor),
+            SectionKind::Data => (self.layout.data_size, &mut self.data_cursor),
+            SectionKind::Bss => (self.layout.bss_size, &mut self.bss_cursor),
+            SectionKind::Text => return Ok(0),
+        };
+        let aligned = (*cursor + (align - 1)) & !(align - 1);
+        if aligned > cap {
+            return Err(format!(
+                "section {} out of space when aligning to {}",
+                section.label(),
+                align
+            ));
+        }
+        let pad = aligned - *cursor;
+        *cursor = aligned;
+        Ok(pad)
+    }
+
+    pub fn define_section_label(&mut self, section: SectionKind, name: String) -> u64 {
+        let addr = match section {
+            SectionKind::Rodata => self.layout.rodata_base + self.rodata_cursor as u64,
+            SectionKind::Data => self.layout.data_base + self.data_cursor as u64,
+            SectionKind::Bss => self.layout.bss_base + self.bss_cursor as u64,
+            SectionKind::Text => self.layout.rodata_base + self.rodata_cursor as u64,
+        };
+        self.define_symbol(
+            name,
+            StaticSymbolKind::SectionData {
+                section,
+                address: addr,
+                size: 0,
+            },
+        );
+        addr
+    }
+
     fn current_cursor_address(&self) -> u64 {
         let sec = match self.active_section {
             SectionKind::Text => self.last_data_section,
@@ -575,7 +619,7 @@ fn parse_section_directive(line: &str) -> Result<Option<SectionKind>, String> {
     }
 }
 
-fn strip_nasm_comment(line: &str) -> &str {
+pub(crate) fn strip_nasm_comment(line: &str) -> &str {
     let mut in_quote: Option<char> = None;
     let mut chars = line.char_indices();
     while let Some((idx, ch)) = chars.next() {
