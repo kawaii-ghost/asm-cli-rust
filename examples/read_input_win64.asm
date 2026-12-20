@@ -17,7 +17,7 @@ mov rcx, rax
 lea rdx, [rel buf]
 mov r8d, 64
 lea r9, [rel nread]
-mov qword ptr [rsp+32], NULL
+mov qword [rsp+32], NULL
 call ReadFile
 
 ; 2. Echo the exact bytes read back to STD_OUTPUT_HANDLE (-11) with lpNumberOfBytesWritten = NULL
@@ -26,8 +26,8 @@ call GetStdHandle
 mov rcx, rax
 lea rdx, [rel buf]
 lea rax, [rel nread]
-mov r8d, dword ptr [rax]
+mov r8d, dword [rax]
 xor r9d, r9d
-mov qword ptr [rsp+32], NULL
+mov qword [rsp+32], NULL
 call WriteFile
 add rsp, 40

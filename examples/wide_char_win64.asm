@@ -22,8 +22,8 @@ section .text
 
     ; Save allocated address in rbx and write 0x1337 into it
     mov rbx, rax
-    mov qword ptr [rbx], 0x1337
-    mov r12, qword ptr [rbx]
+    mov qword [rbx], 0x1337
+    mov r12, qword [rbx]
 
     ; 2. Free the allocated memory via VirtualFree
     sub rsp, 40
@@ -38,5 +38,5 @@ section .text
     lea rcx, [rel qpc_val]
     call QueryPerformanceCounter
     lea rax, [rel qpc_val]
-    mov r13, qword ptr [rax]
+    mov r13, qword [rax]
     add rsp, 40

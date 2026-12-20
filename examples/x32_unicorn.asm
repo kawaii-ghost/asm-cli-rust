@@ -15,7 +15,7 @@ section .text
     pop ebx
 
     ; Read from .data (40) + eax (3) -> store 43 (0x2b) into .bss
-    mov ecx, dword ptr [val]
+    mov ecx, dword [val]
     add ecx, eax
-    mov dword ptr [out_val], ecx
-    mov edx, dword ptr [out_val]
+    mov dword [out_val], ecx
+    mov edx, dword [out_val]
