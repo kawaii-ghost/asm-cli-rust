@@ -1180,7 +1180,7 @@ fn test_native_win_api_call_trace_entry_return_and_toggle() {
     let traces1 = m.drain_traces();
     assert_eq!(traces1.len(), 1, "expected 1 trace, got: {:?}", traces1);
     assert!(
-        traces1[0].starts_with("GetStdHandle(nStdHandle=STD_OUTPUT_HANDLE (-11)) = 0x"),
+        traces1[0].starts_with("GetStdHandle(nStdHandle=STD_OUTPUT_HANDLE) = 0x"),
         "unexpected GetStdHandle trace: {}",
         traces1[0]
     );
@@ -1241,7 +1241,7 @@ fn test_native_win_api_call_trace_entry_return_and_toggle() {
     let traces3 = m.drain_traces();
     assert_eq!(traces3.len(), 2, "expected 2 traces, got: {:?}", traces3);
     assert!(
-        traces3[0].starts_with("GetStdHandle(nStdHandle=STD_INPUT_HANDLE (-10)) = 0x"),
+        traces3[0].starts_with("GetStdHandle(nStdHandle=STD_INPUT_HANDLE) = 0x"),
         "unexpected stdin GetStdHandle trace: {}",
         traces3[0]
     );
@@ -1301,7 +1301,7 @@ fn test_native_unix_syscall_trace_and_toggle() {
         traces1
     );
     assert!(
-        traces1[0].contains("write(fd=1, buf=0x")
+        traces1[0].contains("write(fd=STDOUT_FILENO, buf=0x")
             && traces1[0].contains("\"ASj\"")
             && traces1[0].ends_with("count=3) = 3"),
         "unexpected write trace: {}",
@@ -1325,7 +1325,7 @@ fn test_native_unix_syscall_trace_and_toggle() {
         traces2
     );
     assert!(
-        traces2[0].contains("read(fd=0, buf=0x")
+        traces2[0].contains("read(fd=STDIN_FILENO, buf=0x")
             && traces2[0].contains("\"ok\\n\"")
             && traces2[0].ends_with("count=16) = 3"),
         "unexpected read trace: {}",

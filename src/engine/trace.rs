@@ -116,10 +116,10 @@ fn read_u64_remote<F: Fn(u64, usize) -> Option<Vec<u8>>>(addr: u64, read_mem: &F
 
 fn format_win32_std_handle(val: u32) -> String {
     match val as i32 {
-        -10 => "STD_INPUT_HANDLE (-10)".to_string(),
-        -11 => "STD_OUTPUT_HANDLE (-11)".to_string(),
-        -12 => "STD_ERROR_HANDLE (-12)".to_string(),
-        signed => format!("{} (0x{:x})", signed, val),
+        -10 => "STD_INPUT_HANDLE".to_string(),
+        -11 => "STD_OUTPUT_HANDLE".to_string(),
+        -12 => "STD_ERROR_HANDLE".to_string(),
+        signed => signed.to_string(),
     }
 }
 
@@ -150,16 +150,16 @@ fn format_win32_alloc_type(flags: u32) -> String {
     if parts.is_empty() {
         format!("0x{:x}", flags)
     } else if rem != 0 {
-        format!("{}|0x{:x} (0x{:x})", parts.join("|"), rem, flags)
+        format!("{}|0x{:x}", parts.join("|"), rem)
     } else {
-        format!("{} (0x{:x})", parts.join("|"), flags)
+        parts.join("|")
     }
 }
 
 fn format_win32_free_type(flags: u32) -> String {
     match flags {
-        0x4000 => "MEM_DECOMMIT (0x4000)".to_string(),
-        0x8000 => "MEM_RELEASE (0x8000)".to_string(),
+        0x4000 => "MEM_DECOMMIT".to_string(),
+        0x8000 => "MEM_RELEASE".to_string(),
         _ => format!("0x{:x}", flags),
     }
 }
@@ -177,8 +177,8 @@ fn format_win32_page_prot(prot: u32) -> String {
         _ => None,
     };
     match name {
-        Some(n) if prot & !0xFF == 0 => format!("{} (0x{:x})", n, prot),
-        Some(n) => format!("{}|0x{:x} (0x{:x})", n, prot & !0xFF, prot),
+        Some(n) if prot & !0xFF == 0 => n.to_string(),
+        Some(n) => format!("{}|0x{:x}", n, prot & !0xFF),
         None => format!("0x{:x}", prot),
     }
 }
@@ -593,6 +593,24 @@ fn linux_errno_name(errno: i32) -> Option<&'static str> {
     }
 }
 
+fn format_linux_fd(fd: i32) -> String {
+    match fd {
+        0 => "STDIN_FILENO".to_string(),
+        1 => "STDOUT_FILENO".to_string(),
+        2 => "STDERR_FILENO".to_string(),
+        _ => fd.to_string(),
+    }
+}
+
+fn format_linux_whence(whence: i32) -> String {
+    match whence {
+        0 => "SEEK_SET".to_string(),
+        1 => "SEEK_CUR".to_string(),
+        2 => "SEEK_END".to_string(),
+        _ => whence.to_string(),
+    }
+}
+
 fn format_linux_prot(prot: u64) -> String {
     if prot == 0 {
         return "PROT_NONE".to_string();
@@ -605,9 +623,10 @@ fn format_linux_prot(prot: u64) -> String {
             rem &= !bit;
         }
     }
-    if rem != 0 {
-        parts.push("...");
-        format!("{} (0x{:x})", parts.join("|"), prot)
+    if parts.is_empty() {
+        format!("0x{:x}", prot)
+    } else if rem != 0 {
+        format!("{}|0x{:x}", parts.join("|"), rem)
     } else {
         parts.join("|")
     }
@@ -746,14 +765,14 @@ impl LinuxSyscallEntry {
                 };
                 format!(
                     "read(fd={}, buf={}, count={})",
-                    a[0] as i32,
+                    format_linux_fd(a[0] as i32),
                     format_ptr_with_preview(a[1], preview.as_deref()),
                     a[2]
                 )
             }
             1 => format!(
                 "write(fd={}, buf={}, count={})",
-                a[0] as i32,
+                format_linux_fd(a[0] as i32),
                 format_ptr_with_preview(a[1], self.entry_buf_preview.as_deref()),
                 a[2]
             ),
@@ -763,10 +782,12 @@ impl LinuxSyscallEntry {
                 a[1],
                 a[2]
             ),
-            3 => format!("close(fd={})", a[0] as i32),
+            3 => format!("close(fd={})", format_linux_fd(a[0] as i32)),
             8 => format!(
                 "lseek(fd={}, offset={}, whence={})",
-                a[0] as i32, a[1] as i64, a[2] as i32
+                format_linux_fd(a[0] as i32),
+                a[1] as i64,
+                format_linux_whence(a[2] as i32)
             ),
             9 => format!(
                 "mmap(addr={}, length={}, prot={}, flags={}, fd={}, offset=0x{:x})",
@@ -871,14 +892,14 @@ mod tests {
         );
         assert_eq!(
             std_entry.format_with_return(0x1a0, None, |_, _| None),
-            "GetStdHandle(nStdHandle=STD_OUTPUT_HANDLE (-11)) = 0x1a0"
+            "GetStdHandle(nStdHandle=STD_OUTPUT_HANDLE) = 0x1a0"
         );
 
         let va_entry =
             Win32CallEntry::capture("VirtualAlloc", [0, 4096, 0x3000, 0x4, 0, 0], |_, _| None);
         assert_eq!(
             va_entry.format_with_return(0x10000, None, |_, _| None),
-            "VirtualAlloc(lpAddress=NULL, dwSize=4096, flAllocationType=MEM_COMMIT|MEM_RESERVE (0x3000), flProtect=PAGE_READWRITE (0x4)) = 0x10000"
+            "VirtualAlloc(lpAddress=NULL, dwSize=4096, flAllocationType=MEM_COMMIT|MEM_RESERVE, flProtect=PAGE_READWRITE) = 0x10000"
         );
 
         assert!(is_win32_noreturn("ExitProcess"));
@@ -893,7 +914,7 @@ mod tests {
         });
         assert_eq!(
             w.format_with_return(3, |_, _| None),
-            "write(fd=1, buf=0x2000 \"ASj\", count=3) = 3"
+            "write(fd=STDOUT_FILENO, buf=0x2000 \"ASj\", count=3) = 3"
         );
 
         let r = LinuxSyscallEntry::capture(0, [0, 0x3000, 64, 0, 0, 0], |_, _| None);
@@ -902,7 +923,7 @@ mod tests {
                 0x3000 => Some(b"ok\n"[..len].to_vec()),
                 _ => None,
             }),
-            "read(fd=0, buf=0x3000 \"ok\\n\", count=64) = 3"
+            "read(fd=STDIN_FILENO, buf=0x3000 \"ok\\n\", count=64) = 3"
         );
 
         let open_err = LinuxSyscallEntry::capture(
