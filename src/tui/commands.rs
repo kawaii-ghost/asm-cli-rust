@@ -32,6 +32,7 @@ impl TuiApp {
             ":ymm",
             ":zmm",
             ":syntax",
+            ":trace",
             ":watch",
             ":unwatch",
             ":undo",
@@ -549,6 +550,53 @@ impl TuiApp {
             return;
         }
 
+        if let Some(rest) = trimmed.strip_prefix(":trace")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let arg = rest.trim().to_ascii_lowercase();
+            match arg.as_str() {
+                "" => {
+                    let state = if machine.trace_enabled() { "ON" } else { "OFF" };
+                    self.push_log(
+                        LogKind::Info,
+                        format!(
+                            "[trace] currently {} (usage: :trace on | :trace off | :trace toggle)",
+                            state
+                        ),
+                    );
+                }
+                "on" | "1" | "true" => match machine.set_trace_enabled(true) {
+                    Ok(()) => self.push_log(LogKind::Info, "[trace] API/syscall tracing ON"),
+                    Err(e) => self.push_log(LogKind::Error, format!("trace error: {}", e)),
+                },
+                "off" | "0" | "false" => match machine.set_trace_enabled(false) {
+                    Ok(()) => self.push_log(LogKind::Info, "[trace] API/syscall tracing OFF"),
+                    Err(e) => self.push_log(LogKind::Error, format!("trace error: {}", e)),
+                },
+                "toggle" => {
+                    let next = !machine.trace_enabled();
+                    match machine.set_trace_enabled(next) {
+                        Ok(()) => self.push_log(
+                            LogKind::Info,
+                            format!(
+                                "[trace] API/syscall tracing {}",
+                                if next { "ON" } else { "OFF" }
+                            ),
+                        ),
+                        Err(e) => self.push_log(LogKind::Error, format!("trace error: {}", e)),
+                    }
+                }
+                _ => {
+                    self.push_log(LogKind::Error, "usage: :trace [on|off|toggle]");
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         if let Some(rest) = trimmed.strip_prefix(":watch")
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
@@ -623,7 +671,7 @@ impl TuiApp {
                 .unsupported_simd_command_message(cmd)
                 .unwrap_or_else(|| {
                     format!(
-                        "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :clear, :q)",
+                        "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :trace, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :clear, :q)",
                         cmd
                     )
                 });
@@ -769,6 +817,7 @@ impl TuiApp {
                 self.session_lines.push(trimmed.to_string());
                 match machine.start_execute_instruction(verified.bytes) {
                     StartExecResult::Immediate(res) => {
+                        self.drain_and_log_traces(machine);
                         if let Err(err) = res {
                             self.push_log(LogKind::Error, format!("execution error: {}", err));
                         } else if let Some(warn) = machine.take_exec_warning() {
@@ -806,6 +855,12 @@ impl TuiApp {
         self.log_stdout_bytes(&out);
     }
 
+    pub(super) fn drain_and_log_traces(&mut self, machine: &mut Machine<'_>) {
+        for trace_line in machine.drain_traces() {
+            self.push_log(LogKind::Trace, format!("[trace] {}", trace_line));
+        }
+    }
+
     pub(super) fn on_async_exec_finished(
         &mut self,
         res: Result<(), String>,
@@ -814,6 +869,7 @@ impl TuiApp {
         if let Some(handle) = self.active_run.take() {
             machine.commit_running_label(&handle);
         }
+        self.drain_and_log_traces(machine);
         if let Err(err) = res {
             self.push_log(LogKind::Error, format!("execution error: {}", err));
         }
@@ -888,6 +944,7 @@ impl TuiApp {
                 } else {
                     self.push_log(LogKind::Info, format!("[block] [{}]", hex));
                 }
+                self.drain_and_log_traces(machine);
                 if let Some(err) = exec_error {
                     self.push_log(LogKind::Error, format!("execution error: {}", err));
                 } else if let Some(warn) = machine.take_exec_warning() {

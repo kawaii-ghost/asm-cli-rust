@@ -7,7 +7,7 @@ use crate::engine::statics::{
     parse_stdin_command, starts_multiline_block,
 };
 use clap::Parser;
-use nu_ansi_term::Color::Red;
+use nu_ansi_term::Color::{Cyan, Red};
 use unicorn_engine::unicorn_const::Prot;
 
 pub mod engine;
@@ -109,6 +109,9 @@ fn flush_plain_block(m: &mut Machine<'_>, lines: &[String], stdout: &mut io::Std
                 );
             } else {
                 println!("[block] {} : {}", Red.paint("hex"), hex);
+            }
+            for trace_line in m.drain_traces() {
+                println!("{} {}", Cyan.paint("[trace]"), trace_line);
             }
             if let Some(err) = exec_error {
                 println!("execution error: {}", err);
@@ -494,11 +497,45 @@ fn handle_plain_top_level_line(
         }
         return false;
     }
+    if let Some(rest) = trimmed.strip_prefix(":trace")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let arg = rest.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" => {
+                let state = if m.trace_enabled() { "ON" } else { "OFF" };
+                println!(
+                    "[trace] currently {} (usage: :trace on | :trace off | :trace toggle)",
+                    state
+                );
+            }
+            "on" | "1" | "true" => match m.set_trace_enabled(true) {
+                Ok(()) => println!("[trace] API/syscall tracing ON"),
+                Err(e) => println!("trace error: {}", e),
+            },
+            "off" | "0" | "false" => match m.set_trace_enabled(false) {
+                Ok(()) => println!("[trace] API/syscall tracing OFF"),
+                Err(e) => println!("trace error: {}", e),
+            },
+            "toggle" => {
+                let next = !m.trace_enabled();
+                match m.set_trace_enabled(next) {
+                    Ok(()) => println!(
+                        "[trace] API/syscall tracing {}",
+                        if next { "ON" } else { "OFF" }
+                    ),
+                    Err(e) => println!("trace error: {}", e),
+                }
+            }
+            _ => println!("usage: :trace [on|off|toggle]"),
+        }
+        return false;
+    }
     if trimmed.starts_with(':') {
         let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
         let msg = m.unsupported_simd_command_message(cmd).unwrap_or_else(|| {
             format!(
-                "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :q)",
+                "unknown command '{}' (available: :xmm, :ymm, :zmm, :syntax, :trace, :watch, :unwatch, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :q)",
                 cmd
             )
         });
@@ -600,6 +637,9 @@ fn handle_plain_top_level_line(
             m.push_undo_snapshot();
             session_lines.push(trimmed.to_string());
             m.write_instruction(r.bytes);
+            for trace_line in m.drain_traces() {
+                println!("{} {}", Cyan.paint("[trace]"), trace_line);
+            }
             let out = m.drain_child_output();
             if !out.is_empty() {
                 print!("{}", String::from_utf8_lossy(&out));

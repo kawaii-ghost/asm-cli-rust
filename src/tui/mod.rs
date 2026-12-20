@@ -18,6 +18,7 @@ use crate::engine::statics::{PendingBlock, SectionKind, SectionScope};
 enum LogKind {
     Command,
     Info,
+    Trace,
     Error,
 }
 
@@ -197,6 +198,7 @@ impl TuiApp {
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 if let Some(handle) = self.active_run.take() {
                     machine.interrupt_execution(&handle);
+                    self.drain_and_log_traces(machine);
                     self.drain_and_log_stdout(machine);
                     self.push_log(LogKind::Error, "[execution interrupted (Ctrl-C)]");
                     self.refresh_snapshots(machine);
@@ -215,6 +217,7 @@ impl TuiApp {
             (KeyCode::Esc, _) if self.active_run.is_some() => {
                 if let Some(handle) = self.active_run.take() {
                     machine.interrupt_execution(&handle);
+                    self.drain_and_log_traces(machine);
                     self.drain_and_log_stdout(machine);
                     self.push_log(LogKind::Error, "[execution interrupted (Esc)]");
                     self.refresh_snapshots(machine);
