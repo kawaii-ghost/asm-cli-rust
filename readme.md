@@ -6,7 +6,8 @@ This project is inspired by https://github.com/poppycompass/asmshell
 
 ## Preview
 
-![x64](images/x64.png)
+<img width="2560" height="1600" alt="x64" src="https://github.com/user-attachments/assets/245f3f97-a485-4241-9ffb-7f16eade42e0" />
+
 
 ## Usage
 
